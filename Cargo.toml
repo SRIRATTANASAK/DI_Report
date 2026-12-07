@@ -15,6 +15,9 @@ toml = "0.8"
 eframe = "0.29"
 egui_extras = "0.29"
 rust_xlsxwriter = "0.79"
+rfd = "0.15"
+csv = "1"
+encoding_rs = "0.8"
 
 [profile.release]
 strip = true

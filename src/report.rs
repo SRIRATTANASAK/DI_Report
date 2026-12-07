@@ -134,8 +134,8 @@ pub fn print_status(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn run_verify(conn: &Connection) -> Result<()> {
-    // REQ-C03: check duplicate 0 at v_selected (before dim_parameters join)
+pub fn verify_summary_text(conn: &Connection) -> Result<(bool, String)> {
+    // REQ-C03 & D3: check duplicate 0 at v_selected, view cols 69, dim_parameters 1479, non-empty fact_spc_raw, integrity ok
     let dup_cnt: i64 = conn.query_row(
         "SELECT COUNT(*) FROM (
             SELECT report_year, report_week, merged_key, COUNT(*) c
@@ -156,16 +156,41 @@ pub fn run_verify(conn: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
+    let fact_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM fact_spc_raw", [], |r| r.get(0))?;
+    let exp_sum = conn.query_row("SELECT COUNT(*) FROM v_export_summary", [], |r| r.get::<_, i64>(0));
+    let exp_kpi = conn.query_row("SELECT COUNT(*) FROM v_export_kpi_weekly", [], |r| r.get::<_, i64>(0));
+    let exp_cmp = conn.query_row("SELECT COUNT(*) FROM v_export_comparison", [], |r| r.get::<_, i64>(0));
+    let exp_ok = exp_sum.is_ok() && exp_kpi.is_ok() && exp_cmp.is_ok();
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
 
-    println!("verify: v_selected_dups={} (expect 0)", dup_cnt);
-    println!("verify: vw_summary_report_cols={} (expect 69)", view_cols);
-    println!("verify: dim_parameters={} (expect 1479), ch_id_2694={} (expect 1)", dim_cnt, dim_2694);
-    println!("verify: integrity_check={}", integrity);
+    let pass = dup_cnt == 0
+        && view_cols == 69
+        && dim_cnt == 1479
+        && dim_2694 == 1
+        && fact_cnt > 0
+        && exp_ok
+        && integrity == "ok";
 
-    if dup_cnt != 0 || integrity != "ok" {
+    let exp_note = format!(
+        "\nverify: v_export_summary={}, v_export_kpi_weekly={}, v_export_comparison={}",
+        exp_sum.map(|n| n.to_string()).unwrap_or_else(|e| format!("ERR({})", e)),
+        exp_kpi.map(|n| n.to_string()).unwrap_or_else(|e| format!("ERR({})", e)),
+        exp_cmp.map(|n| n.to_string()).unwrap_or_else(|e| format!("ERR({})", e)),
+    );
+
+    let text = format!(
+        "verify: v_selected_dups={} (expect 0)\nverify: vw_summary_report_cols={} (expect 69)\nverify: dim_parameters={} (expect 1479), ch_id_2694={} (expect 1)\nverify: fact_spc_raw={} (>0)\nverify: integrity_check={}{}\nverify: {}",
+        dup_cnt, view_cols, dim_cnt, dim_2694, fact_cnt, integrity, exp_note,
+        if pass { "PASS" } else { "FAIL" }
+    );
+    Ok((pass, text))
+}
+
+pub fn run_verify(conn: &Connection) -> Result<()> {
+    let (pass, text) = verify_summary_text(conn)?;
+    println!("{}", text);
+    if !pass {
         anyhow::bail!("verify FAILED");
     }
-    println!("verify: PASS");
     Ok(())
 }

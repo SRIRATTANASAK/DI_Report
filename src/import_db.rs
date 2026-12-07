@@ -13,11 +13,18 @@ pub fn backup_db_if_exists(db_path: &Path) -> Result<Option<String>> {
     if meta.len() == 0 {
         return Ok(None);
     }
-    let ts = Local::now().format("%Y%m%d_%H%M%S");
+    let ts = Local::now().format("%Y%m%d_%H%M%S_%3f");
     let stem = db_path.file_stem().and_then(|s| s.to_str()).unwrap_or("cpk");
     let bak = db_path.with_file_name(format!("{}_bak_{}.db", stem, ts));
-    std::fs::copy(db_path, &bak)
-        .with_context(|| format!("ไม่สามารถสำรองฐานข้อมูลไปที่ {}", bak.display()))?;
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("ไม่สามารถเปิดฐานข้อมูลเพื่อสำรอง: {}", db_path.display()))?;
+    conn.execute("VACUUM INTO ?1", [bak.to_string_lossy().as_ref()])
+        .with_context(|| format!("ไม่สามารถสำรองฐานข้อมูลด้วย VACUUM INTO ไปที่ {}", bak.display()))?;
+    let bak_meta = std::fs::metadata(&bak)
+        .with_context(|| format!("ไม่พบไฟล์สำรองหลัง VACUUM INTO: {}", bak.display()))?;
+    if bak_meta.len() == 0 {
+        bail!("ไฟล์สำรองมีขนาด 0 ไบต์: {}", bak.display());
+    }
     Ok(Some(bak.display().to_string()))
 }
 

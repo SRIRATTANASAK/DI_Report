@@ -12,7 +12,14 @@ use std::sync::{Arc, Mutex};
 use crate::formula::{add_formula, eval_expr, parse_expr, set_formula, set_formula_active};
 use crate::import_db::{import_comparison_db, import_from_master_db};
 use crate::ingest::{ingest_parameters, ingest_week};
-use crate::report::{query_db_badges, query_kpis, query_pivot, query_years_weeks, KpiSummary, PivotRow};
+use crate::oneoff_import::{
+    auto_guess_mapping, import_one_off_file, parse_tabular_file, BadRow, DuplicatePolicy,
+    FileEncoding, ParsedFile, TARGET_FIELDS,
+};
+use crate::report::{
+    query_db_badges, query_kpis, query_pivot, query_years_weeks, verify_summary_text, KpiSummary,
+    PivotRow,
+};
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -65,6 +72,23 @@ pub struct CpkApp {
     comp_db_path_str: String,
     bg_busy: Arc<Mutex<bool>>,
     bg_log: Arc<Mutex<String>>,
+    // P3: DB picker, read-only, D9b note
+    db_input_str: String,
+    read_only: bool,
+    pending_create_db: Option<PathBuf>,
+    d9b_note: String,
+    // P3: One-off import state
+    oneoff_files: Vec<PathBuf>,
+    oneoff_delim: usize, // 0=comma, 1=semicolon, 2=tab, 3=pipe
+    oneoff_enc: FileEncoding,
+    oneoff_has_header: bool,
+    oneoff_parsed: Option<ParsedFile>,
+    oneoff_mapping: Vec<String>,
+    oneoff_year: String,
+    oneoff_week: String,
+    oneoff_dup_policy: DuplicatePolicy,
+    oneoff_bad_rows: Vec<BadRow>,
+    verify_result_text: String,
 }
 
 impl CpkApp {
@@ -79,6 +103,7 @@ impl CpkApp {
         cc.egui_ctx.set_fonts(fonts);
         cc.egui_ctx.set_visuals(egui::Visuals::light());
 
+        let db_input_str = db_path.to_string_lossy().to_string();
         let mut app = Self {
             db_path,
             data_root,
@@ -108,16 +133,88 @@ impl CpkApp {
             comp_db_path_str: String::new(),
             bg_busy: Arc::new(Mutex::new(false)),
             bg_log: Arc::new(Mutex::new(String::new())),
+            db_input_str,
+            read_only: false,
+            pending_create_db: None,
+            d9b_note: String::new(),
+            oneoff_files: vec![],
+            oneoff_delim: 0,
+            oneoff_enc: FileEncoding::Utf8,
+            oneoff_has_header: true,
+            oneoff_parsed: None,
+            oneoff_mapping: vec![],
+            oneoff_year: "2026".to_string(),
+            oneoff_week: "LW01".to_string(),
+            oneoff_dup_policy: DuplicatePolicy::Skip,
+            oneoff_bad_rows: vec![],
+            verify_result_text: String::new(),
         };
+        app.check_writable();
         app.refresh_all();
         app
     }
 
-    fn open_conn(&self) -> Result<Connection> {
-        if !self.db_path.exists() {
-            anyhow::bail!("ไม่พบไฟล์ฐานข้อมูล: {}", self.db_path.display());
+    fn check_writable(&mut self) {
+        let writable = if let Some(parent) = self.db_path.parent() {
+            if !parent.exists() {
+                false
+            } else {
+                let probe = parent.join(".cpk_write_probe");
+                match std::fs::write(&probe, b"ok") {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&probe);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+        } else {
+            false
+        };
+        self.read_only = !writable;
+    }
+
+    fn save_db_path_to_config(&self) {
+        let cfg_path = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("config.toml")))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("config.toml"));
+        let mut doc = if let Ok(txt) = std::fs::read_to_string(&cfg_path) {
+            txt.parse::<toml::Table>().unwrap_or_default()
+        } else {
+            toml::Table::new()
+        };
+        doc.insert(
+            "db_path".to_string(),
+            toml::Value::String(self.db_path.to_string_lossy().to_string()),
+        );
+        let _ = std::fs::write(&cfg_path, doc.to_string());
+    }
+
+    fn switch_db(&mut self, new_path: PathBuf) {
+        if !new_path.exists() {
+            self.pending_create_db = Some(new_path);
+            return;
         }
-        Ok(Connection::open(&self.db_path)?)
+        match crate::validate_db(&new_path) {
+            Ok(_) => {
+                self.db_path = new_path;
+                self.db_input_str = self.db_path.to_string_lossy().to_string();
+                self.check_writable();
+                self.save_db_path_to_config();
+                self.years_weeks.clear();
+                self.refresh_all();
+                self.status_msg = format!("เชื่อมต่อฐานข้อมูลสำเร็จ: {}", self.db_path.display());
+            }
+            Err(e) => {
+                self.status_msg = format!("ไม่สามารถใช้ฐานข้อมูล: {}", e);
+            }
+        }
+    }
+
+    fn open_conn(&self) -> Result<Connection> {
+        crate::open_ro_db(&self.db_path)
     }
 
     fn refresh_all(&mut self) {
@@ -126,10 +223,17 @@ impl CpkApp {
             return;
         };
         if let Ok(yw) = query_years_weeks(&conn) {
-            if !yw.is_empty() && !yw.iter().any(|(y, w)| *y == self.selected_year && w == &self.selected_week) {
-                // REQ-X05: default to latest week
-                self.selected_year = yw[0].0;
-                self.selected_week = yw[0].1.clone();
+            if !yw.is_empty() && self.years_weeks.is_empty() {
+                // D9b: open at newest week, but stay on 2026 LW01 if newest data is 2027
+                if yw[0].0 >= 2027 && yw.iter().any(|(y, w)| *y == 2026 && w == "LW01") {
+                    self.selected_year = 2026;
+                    self.selected_week = "LW01".to_string();
+                    self.d9b_note = format!("หมายเหตุ: มีข้อมูลใหม่ถึง {}-{} (เปิดที่ 2026-LW01 เป็นค่าเริ่มต้น)", yw[0].0, yw[0].1);
+                } else {
+                    self.selected_year = yw[0].0;
+                    self.selected_week = yw[0].1.clone();
+                    self.d9b_note.clear();
+                }
             }
             self.years_weeks = yw;
         }
@@ -270,13 +374,55 @@ impl eframe::App for CpkApp {
                 if ui.button("รีเฟรชข้อมูล").clicked() {
                     self.refresh_all();
                 }
-                if ui.button("+ นำเข้า Raw Data").clicked() {
+                if !self.read_only && ui.button("+ นำเข้า Raw Data").clicked() {
                     self.active_tab = Tab::IngestData;
                 }
                 if ui.button("เปรียบเทียบโมเดล").clicked() {
                     self.active_tab = Tab::ComparisonAndFormula;
                 }
+                if self.read_only {
+                    ui.colored_label(egui::Color32::from_rgb(180, 90, 0), "[โหมดอ่านอย่างเดียว]");
+                }
             });
+            ui.horizontal(|ui| {
+                ui.label("ฐานข้อมูล (.db):");
+                ui.add(egui::TextEdit::singleline(&mut self.db_input_str).desired_width(300.0));
+                if ui.button("เลือกไฟล์ .db").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("SQLite DB", &["db", "sqlite"]).pick_file() {
+                        self.db_input_str = p.to_string_lossy().to_string();
+                        self.switch_db(p);
+                    }
+                }
+                if ui.button("เชื่อมต่อ").clicked() {
+                    let p = PathBuf::from(self.db_input_str.trim());
+                    self.switch_db(p);
+                }
+                if ui.button("ใช้ค่าเริ่มต้น").clicked() {
+                    let def = PathBuf::from("data/cpk.db");
+                    self.db_input_str = def.to_string_lossy().to_string();
+                    self.switch_db(def);
+                }
+            });
+            if let Some(pending) = self.pending_create_db.clone() {
+                ui.horizontal(|ui| {
+                    ui.colored_label(egui::Color32::RED, format!("ไม่พบไฟล์ {} — ต้องการสร้างฐานใหม่หรือไม่?", pending.display()));
+                    if ui.button("สร้างฐานใหม่").clicked() {
+                        match crate::open_and_init_db(&pending, &crate::Config::default()) {
+                            Ok(_) => {
+                                self.pending_create_db = None;
+                                self.switch_db(pending);
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("สร้างฐานใหม่ไม่สำเร็จ: {}", e);
+                                self.pending_create_db = None;
+                            }
+                        }
+                    }
+                    if ui.button("ยกเลิก").clicked() {
+                        self.pending_create_db = None;
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("ปี (Year):");
                 let years: Vec<i64> = {
@@ -309,6 +455,12 @@ impl eframe::App for CpkApp {
 
                 if ui.checkbox(&mut self.cat_abc_only, "กรองเฉพาะ Category: A, B, C").changed() {
                     self.refresh_all();
+                }
+                if self.cat_abc_only {
+                    ui.colored_label(egui::Color32::from_rgb(0, 100, 180), "กำลังกรอง Category A,B,C");
+                }
+                if !self.d9b_note.is_empty() {
+                    ui.small(&self.d9b_note);
                 }
                 ui.separator();
                 ui.label(format!("ข้อมูลปัจจุบัน: ปี {} สัปดาห์ {}", self.selected_year, self.selected_week));
@@ -480,7 +632,53 @@ impl CpkApp {
             });
         });
         ui.separator();
-        ui.label(format!("ตารางเปรียบเทียบ (ปี {} สัปดาห์ {}): {} แถว", self.selected_year, self.selected_week, self.comp_table.rows.len()));
+        ui.horizontal(|ui| {
+            ui.label(format!("ตารางเปรียบเทียบ (ปี {} สัปดาห์ {}): {} แถว", self.selected_year, self.selected_week, self.comp_table.rows.len()));
+            if ui.button("ส่งออกทั้งฐานเป็น CSV (Power BI)").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    let db_p = self.db_path.clone();
+                    let log = self.bg_log.clone();
+                    std::thread::spawn(move || {
+                        let res = (|| -> Result<String> {
+                            let conn = crate::open_ro_db(&db_p)?;
+                            for (view_name, file_name) in [
+                                ("v_export_summary", "v_export_summary.csv"),
+                                ("v_export_kpi_weekly", "v_export_kpi_weekly.csv"),
+                                ("v_export_comparison", "v_export_comparison.csv"),
+                            ] {
+                                let mut stmt = conn.prepare(&format!("SELECT * FROM {}", view_name))?;
+                                let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+                                let n = cols.len();
+                                let mut rows_out = Vec::new();
+                                let mut qrows = stmt.query([])?;
+                                while let Some(r) = qrows.next()? {
+                                    let mut row = Vec::with_capacity(n);
+                                    for i in 0..n {
+                                        let v = match r.get_ref(i)? {
+                                            rusqlite::types::ValueRef::Null => String::new(),
+                                            rusqlite::types::ValueRef::Integer(x) => x.to_string(),
+                                            rusqlite::types::ValueRef::Real(x) => format!("{}", x),
+                                            rusqlite::types::ValueRef::Text(x) => String::from_utf8_lossy(x).into_owned(),
+                                            rusqlite::types::ValueRef::Blob(_) => "[blob]".to_string(),
+                                        };
+                                        row.push(v);
+                                    }
+                                    rows_out.push(row);
+                                }
+                                let tbl = TableData { headers: cols, rows: rows_out };
+                                let out_p = dir.join(file_name);
+                                export_csv_bom(&out_p, &tbl)?;
+                            }
+                            Ok(format!("ส่งออก CSV ทั้ง 3 view สำเร็จที่ {}", dir.display()))
+                        })();
+                        *log.lock().unwrap() = match res {
+                            Ok(m) => m,
+                            Err(e) => format!("ส่งออก CSV ผิดพลาด: {}", e),
+                        };
+                    });
+                }
+            }
+        });
         render_virtual_table(ui, &self.comp_table, &self.search_text);
     }
 
@@ -517,6 +715,180 @@ impl CpkApp {
 
     fn ui_ingest(&mut self, ui: &mut egui::Ui) {
         let busy = *self.bg_busy.lock().unwrap();
+        if self.read_only {
+            ui.colored_label(egui::Color32::RED, "โหมดอ่านอย่างเดียว: ไม่สามารถนำเข้าข้อมูลได้");
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("ตรวจเลข (Verify)").clicked() {
+                if let Ok(conn) = self.open_conn() {
+                    match verify_summary_text(&conn) {
+                        Ok((_, txt)) => self.verify_result_text = txt,
+                        Err(e) => self.verify_result_text = format!("Verify Error: {}", e),
+                    }
+                }
+            }
+        });
+        if !self.verify_result_text.is_empty() {
+            ui.group(|ui| {
+                ui.label(&self.verify_result_text);
+            });
+        }
+        ui.separator();
+        ui.collapsing("นำเข้าไฟล์ภายนอกครั้งเดียว (Excel / CSV / TXT)", |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("เลือกไฟล์ (.xlsx/.csv/.txt)").clicked() {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Data", &["xlsx", "xlsm", "xls", "csv", "txt"])
+                        .pick_files()
+                    {
+                        self.oneoff_files = files;
+                        self.oneoff_parsed = None;
+                        self.oneoff_bad_rows.clear();
+                    }
+                }
+                ui.label(format!("เลือกแล้ว {} ไฟล์", self.oneoff_files.len()));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Delimiter:");
+                egui::ComboBox::from_id_salt("delim_cb")
+                    .selected_text(["Comma (,)", "Semicolon (;)", "Tab (\\t)", "Pipe (|)"][self.oneoff_delim])
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.oneoff_delim, 0, "Comma (,)");
+                        ui.selectable_value(&mut self.oneoff_delim, 1, "Semicolon (;)");
+                        ui.selectable_value(&mut self.oneoff_delim, 2, "Tab (\\t)");
+                        ui.selectable_value(&mut self.oneoff_delim, 3, "Pipe (|)");
+                    });
+                ui.label("Encoding:");
+                egui::ComboBox::from_id_salt("enc_cb")
+                    .selected_text(match self.oneoff_enc {
+                        FileEncoding::Auto => "Auto",
+                        FileEncoding::Utf8 => "UTF-8",
+                        FileEncoding::Utf16 => "UTF-16",
+                        FileEncoding::Tis620 => "TIS-620 / Windows-874",
+                        FileEncoding::Ansi1252 => "ANSI (Windows-1252)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.oneoff_enc, FileEncoding::Utf8, "UTF-8");
+                        ui.selectable_value(&mut self.oneoff_enc, FileEncoding::Tis620, "TIS-620 / Windows-874");
+                        ui.selectable_value(&mut self.oneoff_enc, FileEncoding::Ansi1252, "ANSI (Windows-1252)");
+                    });
+                ui.checkbox(&mut self.oneoff_has_header, "แถวแรกเป็นหัวตาราง");
+                if ui.button("อ่านตัวอย่าง (Preview)").clicked() {
+                    if let Some(first) = self.oneoff_files.first() {
+                        let delim = [b',', b';', b'\t', b'|'][self.oneoff_delim];
+                        match parse_tabular_file(first, delim, self.oneoff_enc, self.oneoff_has_header) {
+                            Ok(p) => {
+                                self.oneoff_mapping = auto_guess_mapping(&p.headers);
+                                self.oneoff_parsed = Some(p);
+                            }
+                            Err(e) => {
+                                *self.bg_log.lock().unwrap() = format!("อ่านไฟล์ไม่สำเร็จ: {}", e);
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(parsed) = &self.oneoff_parsed {
+                ui.label(format!("พบทั้งหมด {} แถว (แสดงตัวอย่าง 10 แถวแรก)", parsed.rows.len()));
+                ui.horizontal(|ui| {
+                    ui.label("ปีเริ่มต้น:");
+                    ui.add(egui::TextEdit::singleline(&mut self.oneoff_year).desired_width(60.0));
+                    ui.label("สัปดาห์เริ่มต้น:");
+                    ui.add(egui::TextEdit::singleline(&mut self.oneoff_week).desired_width(60.0));
+                    ui.label("หากปี+สัปดาห์+Area+Period ซ้ำ:");
+                    egui::ComboBox::from_id_salt("dup_cb")
+                        .selected_text(match self.oneoff_dup_policy {
+                            DuplicatePolicy::Replace => "แทนที่",
+                            DuplicatePolicy::Skip => "ข้าม",
+                            DuplicatePolicy::Cancel => "ยกเลิก",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.oneoff_dup_policy, DuplicatePolicy::Replace, "แทนที่");
+                            ui.selectable_value(&mut self.oneoff_dup_policy, DuplicatePolicy::Skip, "ข้าม");
+                            ui.selectable_value(&mut self.oneoff_dup_policy, DuplicatePolicy::Cancel, "ยกเลิก");
+                        });
+                });
+                egui::ScrollArea::horizontal().id_salt("map_scroll").show(ui, |ui| {
+                    egui::Grid::new("map_grid").striped(true).show(ui, |ui| {
+                        for (i, h) in parsed.headers.iter().enumerate() {
+                            ui.vertical(|ui| {
+                                ui.strong(h);
+                                if let Some(sel) = self.oneoff_mapping.get_mut(i) {
+                                    egui::ComboBox::from_id_salt(format!("map_{}", i))
+                                        .selected_text(sel.as_str())
+                                        .show_ui(ui, |ui| {
+                                            for &tf in TARGET_FIELDS {
+                                                ui.selectable_value(sel, tf.to_string(), tf);
+                                            }
+                                        });
+                                }
+                            });
+                        }
+                        ui.end_row();
+                        for row in parsed.rows.iter().take(10) {
+                            for i in 0..parsed.headers.len() {
+                                ui.label(row.get(i).map(|s| s.as_str()).unwrap_or(""));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                if ui.add_enabled(!busy, egui::Button::new("ยืนยันนำเข้าไฟล์ที่เลือก")).clicked() {
+                    let db_p = self.db_path.clone();
+                    let files = self.oneoff_files.clone();
+                    let delim = [b',', b';', b'\t', b'|'][self.oneoff_delim];
+                    let enc = self.oneoff_enc;
+                    let has_h = self.oneoff_has_header;
+                    let mapping = self.oneoff_mapping.clone();
+                    let yr: i64 = self.oneoff_year.trim().parse().unwrap_or(2026);
+                    let wk = self.oneoff_week.trim().to_string();
+                    let pol = self.oneoff_dup_policy;
+                    let mut total_ins = 0usize;
+                    let mut total_skip = 0usize;
+                    let mut all_bad = Vec::new();
+                    let mut err_msg = None;
+                    for f in files {
+                        match parse_tabular_file(&f, delim, enc, has_h)
+                            .and_then(|p| import_one_off_file(&db_p, &f, &p, &mapping, yr, &wk, pol, "GUI"))
+                        {
+                            Ok(sum) => {
+                                total_ins += sum.inserted;
+                                total_skip += sum.skipped;
+                                all_bad.extend(sum.bad_rows);
+                            }
+                            Err(e) => {
+                                err_msg = Some(format!("{}: {}", f.display(), e));
+                                break;
+                            }
+                        }
+                    }
+                    self.oneoff_bad_rows = all_bad;
+                    *self.bg_log.lock().unwrap() = if let Some(e) = err_msg {
+                        format!("นำเข้าไม่สำเร็จ: {}", e)
+                    } else {
+                        format!("นำเข้าสำเร็จ: บันทึก {} แถว (ข้าม {} แถว, แถวเสีย {} แถว) — หมายเหตุ: เฉพาะแถวที่เข้าเกณฑ์ H>25 จึงจะปรากฏใน Summary", total_ins, total_skip, self.oneoff_bad_rows.len())
+                    };
+                    self.refresh_all();
+                }
+            }
+            if !self.oneoff_bad_rows.is_empty() {
+                ui.colored_label(egui::Color32::RED, format!("แถวที่ผิดรูป ({} แถว):", self.oneoff_bad_rows.len()));
+                egui::Grid::new("bad_rows_grid").striped(true).show(ui, |ui| {
+                    ui.strong("ไฟล์");
+                    ui.strong("แถวที่");
+                    ui.strong("สาเหตุ");
+                    ui.end_row();
+                    for b in self.oneoff_bad_rows.iter().take(50) {
+                        ui.label(&b.file_name);
+                        ui.label(b.row_num.to_string());
+                        ui.label(&b.reason);
+                        ui.end_row();
+                    }
+                });
+            }
+        });
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("ปี:");
             ui.text_edit_singleline(&mut self.ingest_year_str);

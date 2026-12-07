@@ -4,6 +4,7 @@ mod formula;
 mod gui;
 mod import_db;
 mod ingest;
+mod oneoff_import;
 mod report;
 mod schema;
 mod xlsx;
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
-struct Config {
+pub struct Config {
     data_root: PathBuf,
     year: Option<i64>,
     db_path: PathBuf,
@@ -41,6 +42,8 @@ impl Default for Config {
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -62,6 +65,22 @@ enum Cmd {
         from_db: Option<PathBuf>,
         #[arg(long)]
         comparison: Option<PathBuf>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        year: Option<i64>,
+        #[arg(long)]
+        week: Option<String>,
+        #[arg(long)]
+        area: Option<String>,
+        #[arg(long)]
+        period: Option<String>,
+        #[arg(long, default_value = "skip")]
+        mode: String,
+        #[arg(long, default_value = "auto")]
+        csv_delimiter: String,
+        #[arg(long, default_value = "auto")]
+        encoding: String,
     },
     Formula {
         #[command(subcommand)]
@@ -137,13 +156,72 @@ fn resolve_db(cfg: &Config, base: &Path) -> PathBuf {
     }
 }
 
-fn open_and_init_db(db_path: &Path, cfg: &Config) -> Result<Connection> {
+pub fn validate_db(db_path: &Path) -> Result<()> {
+    if !db_path.exists() {
+        anyhow::bail!("ไม่พบไฟล์ฐานข้อมูล: {}", db_path.display());
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .with_context(|| format!("ไม่สามารถเปิดไฟล์ฐานข้อมูล (ไม่ใช่ไฟล์ SQLite หรือไม่มีสิทธิ์อ่าน): {}", db_path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .with_context(|| format!("ไฟล์ฐานข้อมูลเสียหายหรืออ่านไม่ได้: {}", db_path.display()))?;
+    if integrity != "ok" {
+        anyhow::bail!("ฐานข้อมูลไม่สมบูรณ์ (integrity_check = {}): {}", integrity, db_path.display());
+    }
+    for tbl in ["dim_parameters", "fact_spc_raw", "vw_summary_report", "model_comparison", "formula_registry"] {
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+            [tbl],
+            |r| r.get(0),
+        )?;
+        if cnt == 0 {
+            anyhow::bail!("สคีมาฐานข้อมูลไม่รองรับ (ไม่พบ {}): {}", tbl, db_path.display());
+        }
+    }
+    Ok(())
+}
+
+pub fn open_ro_db(db_path: &Path) -> Result<Connection> {
+    validate_db(db_path)?;
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .with_context(|| format!("ไม่สามารถเปิดฐานข้อมูลแบบอ่านอย่างเดียว: {}", db_path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    Ok(conn)
+}
+
+pub fn open_and_init_db(db_path: &Path, cfg: &Config) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(db_path).with_context(|| format!("ไม่สามารถเปิดฐานข้อมูล: {}", db_path.display()))?;
-    conn.execute_batch(schema::SCHEMA)?;
-    conn.execute_batch(schema::COMPARISON_SCHEMA)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")?;
+    let has_export: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name IN ('v_export_summary','v_export_kpi_weekly','v_export_comparison')",
+        [],
+        |r| r.get(0),
+    )?;
+    let export_ok = has_export == 3
+        && conn.query_row("SELECT COUNT(*) FROM v_export_summary", [], |r| r.get::<_, i64>(0)).is_ok();
+    if !export_ok {
+        conn.execute_batch(schema::EXPORT_VIEWS_SQL)?;
+    }
+    let has_dim: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='dim_parameters'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_dim == 0 {
+        conn.execute_batch(schema::SCHEMA)?;
+        conn.execute_batch(schema::COMPARISON_SCHEMA)?;
+    }
     if let Some(m) = cfg.min_samples {
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('min_samples', ?1)", [m.to_string()])?;
     }
@@ -157,12 +235,28 @@ fn open_and_init_db(db_path: &Path, cfg: &Config) -> Result<Connection> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let (cfg, base) = load_config(cli.config.as_deref());
-    let db_path = resolve_db(&cfg, &base);
+    let db_path = match cli.db {
+        Some(p) => p,
+        None => resolve_db(&cfg, &base),
+    };
 
     let Some(cmd) = cli.cmd else {
-        let _ = open_and_init_db(&db_path, &cfg)?;
         return gui::run_gui(db_path, cfg.data_root);
     };
+
+    match cmd {
+        Cmd::Status => {
+            let conn = open_ro_db(&db_path)?;
+            report::print_status(&conn)?;
+            return Ok(());
+        }
+        Cmd::Verify => {
+            let conn = open_ro_db(&db_path)?;
+            report::run_verify(&conn)?;
+            return Ok(());
+        }
+        _ => {}
+    }
 
     let mut conn = open_and_init_db(&db_path, &cfg)?;
 
@@ -196,7 +290,18 @@ fn main() -> Result<()> {
                 println!("ingest {}/{} complete: {} raw rows", y, w, n);
             }
         }
-        Cmd::Import { from_db, comparison } => {
+        Cmd::Import {
+            from_db,
+            comparison,
+            file,
+            year,
+            week,
+            area,
+            period,
+            mode,
+            csv_delimiter,
+            encoding,
+        } => {
             if let Some(src) = from_db {
                 let (d, b, f) = import_db::import_from_master_db(&mut conn, &src, &db_path)?;
                 println!("import --from-db: dim_parameters={}, batches={}, fact_spc_raw={}", d, b, f);
@@ -204,6 +309,67 @@ fn main() -> Result<()> {
             if let Some(comp) = comparison {
                 let n = import_db::import_comparison_db(&mut conn, &comp, &db_path)?;
                 println!("import --comparison: {} rows inserted", n);
+            }
+            if let Some(f) = file {
+                let delim = match csv_delimiter.to_ascii_lowercase().as_str() {
+                    "auto" => 0u8,
+                    "," | "comma" => b',',
+                    ";" | "semicolon" => b';',
+                    "tab" | "\\t" => b'\t',
+                    "pipe" | "|" => b'|',
+                    other => anyhow::bail!("ไม่รู้จัก --csv-delimiter: {}", other),
+                };
+                let enc = match encoding.to_ascii_lowercase().as_str() {
+                    "auto" => oneoff_import::FileEncoding::Auto,
+                    "utf-8" | "utf8" => oneoff_import::FileEncoding::Utf8,
+                    "utf-16" | "utf16" | "utf-16le" => oneoff_import::FileEncoding::Utf16,
+                    "tis-620" | "tis620" | "windows-874" => oneoff_import::FileEncoding::Tis620,
+                    "ansi" | "windows-1252" => oneoff_import::FileEncoding::Ansi1252,
+                    other => anyhow::bail!("ไม่รู้จัก --encoding: {}", other),
+                };
+                let policy = match mode.to_ascii_lowercase().as_str() {
+                    "replace" => oneoff_import::DuplicatePolicy::Replace,
+                    "skip" => oneoff_import::DuplicatePolicy::Skip,
+                    other => anyhow::bail!("--mode ต้องเป็น replace หรือ skip (พบ {})", other),
+                };
+                let parsed = oneoff_import::parse_tabular_file(&f, delim, enc, true)?;
+                let mapping = oneoff_import::auto_guess_mapping(&parsed.headers);
+                println!("Preview (first 10 of {} rows, {} cols):", parsed.rows.len(), parsed.headers.len());
+                for (i, r) in parsed.rows.iter().take(10).enumerate() {
+                    println!("  row {}: {} ...", i + 1, r.iter().take(5).cloned().collect::<Vec<_>>().join(" | "));
+                }
+                let yr = year.unwrap_or(2026);
+                let wk = week.as_deref().unwrap_or("LW01");
+                let sum = oneoff_import::import_one_off_file_with_defaults(
+                    &db_path,
+                    &f,
+                    &parsed,
+                    &mapping,
+                    yr,
+                    wk,
+                    area.as_deref(),
+                    period.as_deref(),
+                    policy,
+                    "CLI",
+                )?;
+                println!(
+                    "import --file: read={}, inserted={}, skipped={}, bad_rows={}",
+                    parsed.rows.len(),
+                    sum.inserted,
+                    sum.skipped,
+                    sum.bad_rows.len()
+                );
+                println!("Filled counts (non-null / {}):", sum.inserted);
+                for (field, cnt) in &sum.filled_counts {
+                    println!("  {:<22} {}/{}", field, cnt, sum.inserted);
+                }
+                for b in sum.bad_rows.iter().take(20) {
+                    println!("  BAD row {} ({}): {}", b.row_num, b.file_name, b.reason);
+                }
+                if sum.inserted == 0 {
+                    anyhow::bail!("ไม่มีแถวที่ถูกนำเข้า (inserted=0)");
+                }
+                return Ok(());
             }
             conn.execute_batch("VACUUM;")?;
         }

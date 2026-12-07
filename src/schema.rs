@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS ingestion_batches (
     period_name       TEXT NOT NULL,
     period_priority   INTEGER NOT NULL,
     source_file_name  TEXT NOT NULL,
-    source_file_path  TEXT NOT NULL UNIQUE,
+    source_file_path  TEXT NOT NULL,
     file_sha256       TEXT,
     row_count         INTEGER NOT NULL DEFAULT 0,
     ingested_at       TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
@@ -501,3 +501,103 @@ SELECT
 FROM vw_summary_report
 GROUP BY [Report_Year], [Report_Week], [Year_Week_Key], [Area];
 ";
+
+pub const EXPORT_VIEWS_SQL: &str = r#"
+DROP VIEW IF EXISTS v_export_summary;
+CREATE VIEW v_export_summary AS
+SELECT
+    [Record_Id] AS record_id,
+    [Report_Year] AS report_year,
+    [Report_Week] AS report_week,
+    [Year_Week_Key] AS year_week_key,
+    [SPC Channel] AS spc_channel,
+    [ChartName] AS chart_name,
+    [Sub SPC Channel] AS sub_spc_channel,
+    [ChartDesc] AS chart_desc,
+    [Area] AS area,
+    [Process] AS process,
+    [Parameter] AS parameter,
+    [Period] AS period,
+    [IFX Category] AS ifx_category,
+    [Category] AS category,
+    [Number of Total Sample] AS number_of_total_sample,
+    [Sample Size] AS sample_size,
+    [Number of Samples Total] AS number_of_samples_total,
+    [X-Bar] AS x_bar,
+    [R-Bar] AS r_bar,
+    [Sigma-bar] AS sigma_bar,
+    [Sigma of Means] AS sigma_of_means,
+    [Sigma of All Raw Values] AS sigma_of_all_raw_values,
+    [USL] AS usl,
+    [Spec Target] AS spec_target,
+    [LSL] AS lsl,
+    [Current UCL(Mean)] AS current_ucl_mean,
+    [Current CL(Mean)] AS current_cl_mean,
+    [Current LCL(Mean)] AS current_lcl_mean,
+    [Current UCL(Range)] AS current_ucl_range,
+    [Current CL(Range)] AS current_cl_range,
+    [Current LCL(Range)] AS current_lcl_range,
+    [DI] AS di,
+    [d1] AS d1,
+    [d2] AS d2,
+    [d3] AS d3,
+    [Cp(JEDEC)] AS cp_jedec,
+    [Cpu(JEDEC)] AS cpu_jedec,
+    [Cpl(JEDEC)] AS cpl_jedec,
+    [Cpk(JEDEC)] AS cpk_jedec,
+    [Cp(AIAG)] AS cp_aiag,
+    [Cpu(AIAG)] AS cpu_aiag,
+    [Cpl(AIAG)] AS cpl_aiag,
+    [Cpk(AIAG)] AS cpk_aiag,
+    [Review Control limit 1=Yes] AS review_control_limit,
+    [Suggest UCL(Mean)] AS suggest_ucl_mean,
+    [Suggest CL(Mean)] AS suggest_cl_mean,
+    [Suggest LCL(Mean)] AS suggest_lcl_mean,
+    [Suggest UCL(Range)] AS suggest_ucl_range,
+    [Suggest CL(Range)] AS suggest_cl_range,
+    [Suggest LCL(Range)] AS suggest_lcl_range,
+    [DI_Status] AS di_status,
+    [d1_Status] AS d1_status,
+    [d2_Status] AS d2_status,
+    [d3_Status] AS d3_status,
+    [Cpk(JEDEC)_Status] AS cpk_jedec_status,
+    [Cpk(AIAG)_Status] AS cpk_aiag_status,
+    [Cpk(JEDEC) Status] AS cpk_jedec_status_raw,
+    [Cpk(AIAG) Status] AS cpk_aiag_status_raw,
+    [DI status] AS di_status_raw,
+    [d1 Status] AS d1_status_raw,
+    [d2 Status] AS d2_status_raw,
+    [3Sigma_Old] AS three_sigma_old,
+    [3Sigma_New] AS three_sigma_new,
+    [Cpc] AS cpc,
+    [Control Limits Condition] AS control_limits_condition,
+    [d3 Status] AS d3_status_raw,
+    [Process Average Status] AS process_average_status,
+    [Propose UCL] AS propose_ucl,
+    [Propose CL] AS propose_cl
+FROM vw_summary_report;
+
+DROP VIEW IF EXISTS v_export_kpi_weekly;
+CREATE VIEW v_export_kpi_weekly AS
+SELECT
+    s.[Report_Year] AS report_year,
+    s.[Report_Week] AS report_week,
+    s.[Year_Week_Key] AS year_week_key,
+    COUNT(*) AS total_active_channels,
+    SUM(CASE WHEN s.[DI_Status] = 'Pass' THEN 1 ELSE 0 END) AS di_pass_count,
+    SUM(CASE WHEN s.[DI_Status] = 'Fail' THEN 1 ELSE 0 END) AS di_fail_count,
+    ROUND(100.0 * SUM(CASE WHEN s.[DI_Status] = 'Pass' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS di_pass_pct,
+    SUM(CASE WHEN s.[Cpk(JEDEC)_Status] = 'Cpk >= 1.5' THEN 1 ELSE 0 END) AS cpk_jedec_pass_count,
+    ROUND(100.0 * SUM(CASE WHEN s.[Cpk(JEDEC)_Status] = 'Cpk >= 1.5' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS cpk_jedec_pass_pct,
+    SUM(CASE WHEN s.[Cpk(AIAG)_Status] = 'Cpk >= 1.67' THEN 1 ELSE 0 END) AS cpk_aiag_pass_count,
+    ROUND(100.0 * SUM(CASE WHEN s.[Cpk(AIAG)_Status] = 'Cpk >= 1.67' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS cpk_aiag_pass_pct,
+    ROUND(AVG(s.[Cpk(JEDEC)]), 2) AS avg_cpk_jedec,
+    ROUND(AVG(s.[DI]), 2) AS avg_di,
+    (SELECT COUNT(*) FROM vw_ooc_7days o WHERE o.[Report_Year] = s.[Report_Year] AND o.[Report_Week] = s.[Report_Week]) AS ooc_count
+FROM vw_summary_report s
+GROUP BY s.[Report_Year], s.[Report_Week], s.[Year_Week_Key];
+
+DROP VIEW IF EXISTS v_export_comparison;
+CREATE VIEW v_export_comparison AS
+SELECT * FROM model_comparison;
+"#;
