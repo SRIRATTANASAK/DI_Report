@@ -17,8 +17,8 @@ use crate::oneoff_import::{
     FileEncoding, ParsedFile, TARGET_FIELDS,
 };
 use crate::report::{
-    query_db_badges, query_kpis, query_pivot, query_years_weeks, verify_summary_text, KpiSummary,
-    PivotRow,
+    query_area_pivot, query_db_badges, query_kpis, query_years_weeks, verify_summary_text,
+    KpiSummary, PivotTable,
 };
 
 #[derive(PartialEq, Clone, Copy)]
@@ -55,7 +55,7 @@ pub struct CpkApp {
     search_text: String,
     badges: (i64, i64, i64),
     kpi: KpiSummary,
-    pivots: Vec<(&'static str, Vec<PivotRow>)>,
+    pivots: Vec<PivotTable>,
     summary_table: TableData,
     ooc_table: TableData,
     comp_table: TableData,
@@ -98,8 +98,16 @@ impl CpkApp {
             "noto_thai".to_owned(),
             egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansThai.ttf")),
         );
+        fonts.font_data.insert(
+            "noto_thai_bold".to_owned(),
+            egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansThai-SemiBold.ttf")),
+        );
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "noto_thai".to_owned());
         fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "noto_thai".to_owned());
+        fonts.families.insert(
+            egui::FontFamily::Name("noto_bold".into()),
+            vec!["noto_thai_bold".to_owned(), "noto_thai".to_owned()],
+        );
         cc.egui_ctx.set_fonts(fonts);
         cc.egui_ctx.set_visuals(egui::Visuals::light());
 
@@ -240,18 +248,9 @@ impl CpkApp {
         self.badges = query_db_badges(&conn).unwrap_or((0, 0, 0));
         self.kpi = query_kpis(&conn, self.selected_year, &self.selected_week, self.cat_abc_only).unwrap_or_default();
 
-        let pivot_cols = [
-            ("Cpk(JEDEC) Status", "Cpk(JEDEC) Status"),
-            ("Cpk(AIAG) Status", "Cpk(AIAG) Status"),
-            ("DI Status", "DI status"),
-            ("d1 Status", "d1 Status"),
-            ("d2 Status (Control Limits)", "Control Limits Condition"),
-            ("d3 Status (Process Average)", "Process Average Status"),
-            ("d3 Pass/Fail", "d3 Status"),
-        ];
-        self.pivots = pivot_cols
+        self.pivots = ["jedec", "aiag", "di", "d1", "d2", "d3", "ooc"]
             .iter()
-            .map(|(title, col)| (*title, query_pivot(&conn, self.selected_year, &self.selected_week, col, self.cat_abc_only).unwrap_or_default()))
+            .filter_map(|k| query_area_pivot(&conn, self.selected_year, &self.selected_week, k, self.cat_abc_only).ok())
             .collect();
 
         self.summary_table = load_query_table(
@@ -362,26 +361,29 @@ fn export_xlsx_table(path: &PathBuf, table: &TableData) -> Result<()> {
 
 impl eframe::App for CpkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+        let navy = egui::Color32::from_rgb(15, 32, 67);
+        let header_frame = egui::Frame::none().fill(navy).inner_margin(egui::Margin::symmetric(10.0, 6.0));
+        egui::TopBottomPanel::top("header").frame(header_frame).show(ctx, |ui| {
+            ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
             ui.horizontal(|ui| {
-                ui.heading("SPC Cpk & DI Summary System");
+                ui.label(egui::RichText::new("SPC Cpk & DI Summary System").family(egui::FontFamily::Name("noto_bold".into())).size(17.0).color(egui::Color32::WHITE));
                 ui.separator();
                 ui.label(format!(
                     "Master DB: {} Params | {} Files | {} Records",
                     self.badges.0, self.badges.1, self.badges.2
                 ));
                 ui.separator();
-                if ui.button("รีเฟรชข้อมูล").clicked() {
+                if ui.add(egui::Button::new(egui::RichText::new("รีเฟรชข้อมูล").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(30, 100, 200))).clicked() {
                     self.refresh_all();
                 }
-                if !self.read_only && ui.button("+ นำเข้า Raw Data").clicked() {
+                if !self.read_only && ui.add(egui::Button::new(egui::RichText::new("+ นำเข้า Raw Data").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(35, 140, 75))).clicked() {
                     self.active_tab = Tab::IngestData;
                 }
-                if ui.button("เปรียบเทียบโมเดล").clicked() {
+                if ui.add(egui::Button::new(egui::RichText::new("เปรียบเทียบโมเดล").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(110, 65, 175))).clicked() {
                     self.active_tab = Tab::ComparisonAndFormula;
                 }
                 if self.read_only {
-                    ui.colored_label(egui::Color32::from_rgb(180, 90, 0), "[โหมดอ่านอย่างเดียว]");
+                    ui.colored_label(egui::Color32::from_rgb(255, 200, 100), "[โหมดอ่านอย่างเดียว]");
                 }
             });
             ui.horizontal(|ui| {
@@ -499,38 +501,48 @@ impl eframe::App for CpkApp {
 
 impl CpkApp {
     fn ui_exec_summary(&self, ui: &mut egui::Ui) {
+        let bold_fam = egui::FontFamily::Name("noto_bold".into());
         ui.horizontal(|ui| {
             let cards = [
-                ("Active Channels", format!("{}", self.kpi.active_channels)),
-                ("% Cpk(JEDEC) > 1.5", format!("{:.1}%", self.kpi.cpk_jedec_pass_pct)),
-                ("% Cpk(AIAG) > 1.67", format!("{:.1}%", self.kpi.cpk_aiag_pass_pct)),
-                ("% Pass DI >= 0.7", format!("{:.1}%", self.kpi.di_pass_pct)),
-                ("7-Days %OOC / %Comment", format!("{:.1}% / {:.1}%", self.kpi.ooc_7d_pct, self.kpi.comment_pct)),
+                ("Active Channels (Total)", format!("{}", self.kpi.active_channels)),
+                ("Overall % Cpk(JEDEC) > 1.5 (Target >= 90%)", format!("{:.1}% (>2.0: {:.1}%)", self.kpi.cpk_jedec_pass_pct, self.kpi.cpk_jedec_gt2_pct)),
+                ("Overall % Cpk(AIAG) > 1.67 (Target >= 90%)", format!("{:.1}% (>2.0: {:.1}%)", self.kpi.cpk_aiag_pass_pct, self.kpi.cpk_aiag_gt2_pct)),
+                ("Overall % Pass DI >= 0.7 (Target >= 90%)", format!("{:.1}% (Pass {}/{})", self.kpi.di_pass_pct, self.kpi.di_pass_cnt, self.kpi.active_channels)),
+                ("7-Days %OOC / %Comment", format!("{:.2}% / {:.2}%", self.kpi.ooc_7d_pct, self.kpi.comment_pct)),
             ];
             for (title, val) in cards {
                 ui.group(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(title);
-                        ui.heading(val);
+                        ui.label(egui::RichText::new(title).family(bold_fam.clone()).size(11.5));
+                        ui.label(egui::RichText::new(val).family(bold_fam.clone()).size(16.0).color(egui::Color32::from_rgb(15, 32, 67)));
                     });
                 });
             }
         });
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (title, rows) in &self.pivots {
-                ui.strong(*title);
-                egui::Grid::new(*title).striped(true).show(ui, |ui| {
-                    ui.strong("Status");
-                    ui.strong("Count");
-                    ui.strong("%");
-                    ui.end_row();
-                    for r in rows {
-                        ui.label(&r.label);
-                        ui.label(r.count.to_string());
-                        ui.label(format!("{:.2}%", r.pct));
+            for (idx, tbl) in self.pivots.iter().enumerate() {
+                ui.label(egui::RichText::new(&tbl.title).family(bold_fam.clone()).size(14.0).color(egui::Color32::from_rgb(15, 32, 67)));
+                ui.push_id(format!("pivot_tbl_{}", idx), |ui| {
+                    egui::Grid::new(format!("pivot_grid_{}", idx)).striped(true).show(ui, |ui| {
+                        for h in &tbl.headers {
+                            egui::Frame::none().fill(egui::Color32::from_rgb(225, 230, 238)).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| {
+                                ui.label(egui::RichText::new(h).family(bold_fam.clone()));
+                            });
+                        }
                         ui.end_row();
-                    }
+                        for r in &tbl.rows {
+                            let is_tot = r.first().map(|s| s.ends_with("Total")).unwrap_or(false);
+                            for cell in r {
+                                if is_tot {
+                                    ui.label(egui::RichText::new(cell).family(bold_fam.clone()));
+                                } else {
+                                    ui.label(cell);
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
                 });
                 ui.add_space(8.0);
             }

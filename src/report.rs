@@ -7,17 +7,28 @@ use rusqlite::{params, Connection};
 pub struct KpiSummary {
     pub active_channels: i64,
     pub cpk_jedec_pass_pct: f64,
+    pub cpk_jedec_gt2_pct: f64,
     pub cpk_aiag_pass_pct: f64,
+    pub cpk_aiag_gt2_pct: f64,
     pub di_pass_pct: f64,
+    pub di_pass_cnt: i64,
     pub ooc_7d_pct: f64,
     pub comment_pct: f64,
 }
 
 #[derive(Debug, Clone)]
-pub struct PivotRow {
-    pub label: String,
-    pub count: i64,
-    pub pct: f64,
+pub struct PivotTable {
+    pub title: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+fn csharp_cat_filter(cat_abc_only: bool) -> &'static str {
+    if cat_abc_only {
+        " AND [Category] IN ('A', 'B', 'C') AND COALESCE([Process], '') NOT IN ('LASERG', 'CLEAN', 'FlipChip', 'FOLPSM1', 'TAPE', '')"
+    } else {
+        ""
+    }
 }
 
 pub fn query_years_weeks(conn: &Connection) -> Result<Vec<(i64, String)>> {
@@ -37,84 +48,196 @@ pub fn query_db_badges(conn: &Connection) -> Result<(i64, i64, i64)> {
     Ok((params_cnt, files_cnt, raw_cnt))
 }
 
-pub fn query_kpis(conn: &Connection, year: i64, week: &str, cat_abc_only: bool) -> Result<KpiSummary> {
-    let cat_filter = if cat_abc_only {
-        " AND [Category] IN ('A', 'B', 'C')"
-    } else {
-        ""
+pub fn query_area_pivot(conn: &Connection, year: i64, week: &str, kind: &str, cat_abc_only: bool) -> Result<PivotTable> {
+    let filt = csharp_cat_filter(cat_abc_only);
+    let kind_l = kind.to_ascii_lowercase();
+    if kind_l == "ooc" {
+        let sql = format!(
+            "SELECT COALESCE([Area], 'Unknown') AS area, COALESCE([Process], 'Unknown') AS proc,
+                COALESCE(SUM(COALESCE([Number of Sample Total], 0)), 0) AS smp,
+                COALESCE(SUM(COALESCE([#Out of Control], 0)), 0) AS ooc,
+                COALESCE(SUM(COALESCE([#Out of Specification], 0)), 0) AS oos,
+                COALESCE(SUM(COALESCE([#No Comment Violation], 0)), 0) AS nocom
+             FROM vw_ooc_7days
+             WHERE [Report_Year] = ?1 AND [Report_Week] = ?2{}
+             GROUP BY 1, 2 ORDER BY 1, 2",
+            filt
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let raw: Vec<(String, String, i64, i64, i64, i64)> = stmt
+            .query_map(params![year, week], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut rows = Vec::new();
+        let mut cur_area = String::new();
+        let (mut a_smp, mut a_ooc, mut a_oos, mut a_nc) = (0i64, 0i64, 0i64, 0i64);
+        let (mut g_smp, mut g_ooc, mut g_oos, mut g_nc) = (0i64, 0i64, 0i64, 0i64);
+        let fmt_ooc = |a: &str, p: &str, s: i64, o: i64, os: i64, nc: i64| -> Vec<String> {
+            let pooc = if s > 0 { 100.0 * (o + os) as f64 / s as f64 } else { 0.0 };
+            let poos = if s > 0 { 100.0 * os as f64 / s as f64 } else { 0.0 };
+            let pcom = if s > 0 { 100.0 * (1.0 - nc as f64 / s as f64) } else { 100.0 };
+            vec![a.to_string(), p.to_string(), s.to_string(), o.to_string(), os.to_string(), nc.to_string(), format!("{:.2}%", pooc), format!("{:.2}%", poos), format!("{:.2}%", pcom)]
+        };
+        for (area, proc_name, s, o, os, nc) in raw {
+            if !cur_area.is_empty() && cur_area != area {
+                rows.push(fmt_ooc(&format!("{} Total", cur_area), "", a_smp, a_ooc, a_oos, a_nc));
+                a_smp = 0; a_ooc = 0; a_oos = 0; a_nc = 0;
+            }
+            cur_area = area.clone();
+            a_smp += s; a_ooc += o; a_oos += os; a_nc += nc;
+            g_smp += s; g_ooc += o; g_oos += os; g_nc += nc;
+            rows.push(fmt_ooc(&area, &proc_name, s, o, os, nc));
+        }
+        if !cur_area.is_empty() {
+            rows.push(fmt_ooc(&format!("{} Total", cur_area), "", a_smp, a_ooc, a_oos, a_nc));
+        }
+        rows.push(fmt_ooc("Grand Total", "", g_smp, g_ooc, g_oos, g_nc));
+        return Ok(PivotTable {
+            title: "7. OOC & Comment Summary (7-Days)".to_string(),
+            headers: vec!["Area", "Process", "Samples", "OOC", "OOS", "No Comment", "% OOC", "% OOS", "% Comment"].into_iter().map(String::from).collect(),
+            rows,
+        });
+    }
+
+    if kind_l == "jedec" || kind_l == "aiag" {
+        let (title, col, c1, c2, c3, p1, p2) = if kind_l == "jedec" {
+            ("1. Cpk (JEDEC)", "[Cpk(JEDEC)_Status]", "Cpk < 1.5", "1.5 < Cpk < 2", "Cpk > 2.0", "% Cpk > 1.5", "% Cpk > 2.0")
+        } else {
+            ("2. Cpk (AIAG)", "[Cpk(AIAG) Status]", "Cpk < 1.67", "1.67 < Cpk <2.0", "Cpk > 2", "% Cpk > 1.67", "% Cpk > 2.0")
+        };
+        let sql = format!(
+            "SELECT COALESCE([Area], 'Unknown'), COALESCE([Process], 'Unknown'),
+                SUM(CASE WHEN {col} = '{c1}' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN {col} = '{c2}' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN {col} = '{c3}' THEN 1 ELSE 0 END),
+                COUNT(*)
+             FROM vw_summary_report
+             WHERE [Report_Year] = ?1 AND [Report_Week] = ?2{filt}
+             GROUP BY 1, 2 ORDER BY 1, 2",
+            col = col, c1 = c1, c2 = c2, c3 = c3, filt = filt
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let raw: Vec<(String, String, i64, i64, i64, i64)> = stmt
+            .query_map(params![year, week], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (area, proc_name, v1, v2, v3, tot) in &raw {
+            if v1 + v2 + v3 != *tot {
+                anyhow::bail!(
+                    "Unrecognized status in {} ({}-{} {} / {}): matched {} of {} rows",
+                    col, year, week, area, proc_name, v1 + v2 + v3, tot
+                );
+            }
+        }
+
+        let mut rows = Vec::new();
+        let mut cur_area = String::new();
+        let (mut a1, mut a2, mut a3, mut at) = (0i64, 0i64, 0i64, 0i64);
+        let (mut g1, mut g2, mut g3, mut gt) = (0i64, 0i64, 0i64, 0i64);
+        let fmt_cpk = |a: &str, p: &str, v1: i64, v2: i64, v3: i64, tot: i64| -> Vec<String> {
+            let pct1 = if tot > 0 { 100.0 * (v2 + v3) as f64 / tot as f64 } else { 0.0 };
+            let pct2 = if tot > 0 { 100.0 * v3 as f64 / tot as f64 } else { 0.0 };
+            vec![a.to_string(), p.to_string(), v1.to_string(), v2.to_string(), v3.to_string(), tot.to_string(), format!("{:.1}%", pct1), format!("{:.1}%", pct2)]
+        };
+        for (area, proc_name, v1, v2, v3, tot) in raw {
+            if !cur_area.is_empty() && cur_area != area {
+                rows.push(fmt_cpk(&format!("{} Total", cur_area), "", a1, a2, a3, at));
+                a1 = 0; a2 = 0; a3 = 0; at = 0;
+            }
+            cur_area = area.clone();
+            a1 += v1; a2 += v2; a3 += v3; at += tot;
+            g1 += v1; g2 += v2; g3 += v3; gt += tot;
+            rows.push(fmt_cpk(&area, &proc_name, v1, v2, v3, tot));
+        }
+        if !cur_area.is_empty() {
+            rows.push(fmt_cpk(&format!("{} Total", cur_area), "", a1, a2, a3, at));
+        }
+        rows.push(fmt_cpk("Grand Total", "", g1, g2, g3, gt));
+        return Ok(PivotTable {
+            title: title.to_string(),
+            headers: vec!["Area", "Process", c1, c2, c3, "Grand Total", p1, p2].into_iter().map(String::from).collect(),
+            rows,
+        });
+    }
+
+    let (title, col) = match kind_l.as_str() {
+        "di" => ("3. DI Status", "[DI status]"),
+        "d1" => ("4. d1 Status", "[d1 Status]"),
+        "d2" => ("5. d2 Status", "[d2 Status]"),
+        _ => ("6. d3 Status", "[d3 Status]"),
     };
     let sql = format!(
-        "SELECT
-            COUNT(*),
-            COALESCE(100.0 * SUM(CASE WHEN [Cpk(JEDEC)] > 1.5 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0),
-            COALESCE(100.0 * SUM(CASE WHEN [Cpk(AIAG)] > 1.67 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0),
-            COALESCE(100.0 * SUM(CASE WHEN [DI_Status] = 'Pass' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0)
+        "SELECT COALESCE([Area], 'Unknown'), COALESCE([Process], 'Unknown'),
+            SUM(CASE WHEN {col} = 'Fail' THEN 1 ELSE 0 END),
+            SUM(CASE WHEN {col} = 'Pass' THEN 1 ELSE 0 END),
+            COUNT(*)
          FROM vw_summary_report
-         WHERE [Report_Year] = ?1 AND [Report_Week] = ?2{}",
-        cat_filter
+         WHERE [Report_Year] = ?1 AND [Report_Week] = ?2{filt}
+         GROUP BY 1, 2 ORDER BY 1, 2",
+        col = col, filt = filt
     );
-    let (active_channels, cpk_jedec_pass_pct, cpk_aiag_pass_pct, di_pass_pct): (i64, f64, f64, f64) =
-        conn.query_row(&sql, params![year, week], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
+    let mut stmt = conn.prepare(&sql)?;
+    let raw: Vec<(String, String, i64, i64, i64)> = stmt
+        .query_map(params![year, week], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let (ooc_7d_pct, comment_pct): (f64, f64) = conn
-        .query_row(
-            "SELECT
-                COALESCE(100.0 * SUM(CASE WHEN COALESCE([#Out of Control], 0) > 0 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0),
-                COALESCE(100.0 * SUM(CASE WHEN COALESCE([#Out of Control], 0) > 0 AND COALESCE([#No Comment Violation], 0) = 0 THEN 1 ELSE 0 END)
-                    / NULLIF(SUM(CASE WHEN COALESCE([#Out of Control], 0) > 0 THEN 1 ELSE 0 END), 0), 100.0)
-             FROM vw_ooc_7days
-             WHERE [Report_Year] = ?1 AND [Report_Week] = ?2",
-            params![year, week],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap_or((0.0, 100.0));
-
-    Ok(KpiSummary {
-        active_channels,
-        cpk_jedec_pass_pct,
-        cpk_aiag_pass_pct,
-        di_pass_pct,
-        ooc_7d_pct,
-        comment_pct,
+    let mut rows = Vec::new();
+    let mut cur_area = String::new();
+    let (mut af, mut ap, mut at) = (0i64, 0i64, 0i64);
+    let (mut gf, mut gp, mut gt) = (0i64, 0i64, 0i64);
+    let fmt_di = |a: &str, p: &str, f: i64, ps: i64, tot: i64| -> Vec<String> {
+        let pct = if tot > 0 { 100.0 * ps as f64 / tot as f64 } else { 0.0 };
+        vec![a.to_string(), p.to_string(), f.to_string(), ps.to_string(), tot.to_string(), format!("{:.1}%", pct)]
+    };
+    for (area, proc_name, f, ps, tot) in raw {
+        if !cur_area.is_empty() && cur_area != area {
+            rows.push(fmt_di(&format!("{} Total", cur_area), "", af, ap, at));
+            af = 0; ap = 0; at = 0;
+        }
+        cur_area = area.clone();
+        af += f; ap += ps; at += tot;
+        gf += f; gp += ps; gt += tot;
+        rows.push(fmt_di(&area, &proc_name, f, ps, tot));
+    }
+    if !cur_area.is_empty() {
+        rows.push(fmt_di(&format!("{} Total", cur_area), "", af, ap, at));
+    }
+    rows.push(fmt_di("Grand Total", "", gf, gp, gt));
+    Ok(PivotTable {
+        title: title.to_string(),
+        headers: vec!["Area", "Process", "Fail", "Pass", "Grand Total", "% Pass"].into_iter().map(String::from).collect(),
+        rows,
     })
 }
 
-pub fn query_pivot(conn: &Connection, year: i64, week: &str, col_name: &str, cat_abc_only: bool) -> Result<Vec<PivotRow>> {
-    let cat_filter = if cat_abc_only {
-        " AND [Category] IN ('A', 'B', 'C')"
-    } else {
-        ""
+pub fn query_kpis(conn: &Connection, year: i64, week: &str, cat_abc_only: bool) -> Result<KpiSummary> {
+    let jedec = query_area_pivot(conn, year, week, "jedec", cat_abc_only)?;
+    let aiag = query_area_pivot(conn, year, week, "aiag", cat_abc_only)?;
+    let di = query_area_pivot(conn, year, week, "di", cat_abc_only)?;
+    let ooc = query_area_pivot(conn, year, week, "ooc", cat_abc_only)?;
+
+    let parse_pct = |s: Option<&String>| -> f64 {
+        s.and_then(|x| x.trim_end_matches('%').parse::<f64>().ok()).unwrap_or(0.0)
     };
-    let sql = format!(
-        "SELECT COALESCE([{col}], 'N/A') AS lbl, COUNT(*) AS cnt
-         FROM vw_summary_report
-         WHERE [Report_Year] = ?1 AND [Report_Week] = ?2{cat_filter}
-         GROUP BY lbl
-         ORDER BY cnt DESC",
-        col = col_name,
-        cat_filter = cat_filter
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let raw: Vec<(String, i64)> = stmt
-        .query_map(params![year, week], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let total: i64 = raw.iter().map(|(_, c)| *c).sum();
-    let mut out: Vec<PivotRow> = raw
-        .into_iter()
-        .map(|(label, count)| PivotRow {
-            label,
-            count,
-            pct: if total > 0 { 100.0 * count as f64 / total as f64 } else { 0.0 },
-        })
-        .collect();
-    out.push(PivotRow {
-        label: "Grand Total".to_string(),
-        count: total,
-        pct: if total > 0 { 100.0 } else { 0.0 },
-    });
-    Ok(out)
+    let parse_i = |s: Option<&String>| -> i64 {
+        s.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0)
+    };
+
+    let j_gt = jedec.rows.last();
+    let a_gt = aiag.rows.last();
+    let d_gt = di.rows.last();
+    let o_gt = ooc.rows.last();
+
+    Ok(KpiSummary {
+        active_channels: parse_i(j_gt.and_then(|r| r.get(5))),
+        cpk_jedec_pass_pct: parse_pct(j_gt.and_then(|r| r.get(6))),
+        cpk_jedec_gt2_pct: parse_pct(j_gt.and_then(|r| r.get(7))),
+        cpk_aiag_pass_pct: parse_pct(a_gt.and_then(|r| r.get(6))),
+        cpk_aiag_gt2_pct: parse_pct(a_gt.and_then(|r| r.get(7))),
+        di_pass_pct: parse_pct(d_gt.and_then(|r| r.get(5))),
+        di_pass_cnt: parse_i(d_gt.and_then(|r| r.get(3))),
+        ooc_7d_pct: parse_pct(o_gt.and_then(|r| r.get(6))),
+        comment_pct: parse_pct(o_gt.and_then(|r| r.get(8))),
+    })
 }
 
 pub fn print_status(conn: &Connection) -> Result<()> {

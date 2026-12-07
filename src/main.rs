@@ -89,6 +89,16 @@ enum Cmd {
     Status,
     Verify,
     Vacuum,
+    Pivot {
+        #[arg(long, default_value_t = 2026)]
+        year: i64,
+        #[arg(long, default_value = "LW01")]
+        week: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        cat_abc: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -265,6 +275,16 @@ fn main() -> Result<()> {
         Cmd::Verify => {
             let conn = open_ro_db(&db_path)?;
             report::run_verify(&conn)?;
+            return Ok(());
+        }
+        Cmd::Pivot { year, week, kind, cat_abc } => {
+            let conn = open_ro_db(&db_path)?;
+            let tbl = report::query_area_pivot(&conn, year, &week, &kind, cat_abc)?;
+            println!("=== {} ({}-{}) ===", tbl.title, year, week);
+            println!("{}", tbl.headers.join(" | "));
+            for r in &tbl.rows {
+                println!("{}", r.join(" | "));
+            }
             return Ok(());
         }
         _ => {}
@@ -455,8 +475,7 @@ fn main() -> Result<()> {
                 }
             }
         },
-        Cmd::Status => report::print_status(&conn)?,
-        Cmd::Verify => report::run_verify(&conn)?,
+        Cmd::Status | Cmd::Verify | Cmd::Pivot { .. } => unreachable!(),
         Cmd::Vacuum => {
             conn.execute_batch("VACUUM;")?;
             println!("VACUUM complete");
