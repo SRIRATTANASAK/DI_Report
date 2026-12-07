@@ -1,0 +1,5 @@
+# CpkDiReport — ตัวอย่างค่าตั้ง
+data_root = 'D:\OpenBot\001_Deliverable\DI_Data'   # อ่านอย่างเดียว
+year = 2026
+db_path = 'data/cpk.db'     # พาธสัมพัทธ์ = เทียบกับโฟลเดอร์ของ config.toml
+min_samples = 25            # เลือกแถวเมื่อ k(tot) > ค่านี้
