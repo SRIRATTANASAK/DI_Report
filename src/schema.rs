@@ -349,7 +349,13 @@ SELECT
     w.chart_name                                            AS [ChartName],
     w.ckc_id                                                AS [Sub SPC Channel],
     w.chart_desc                                            AS [ChartDesc],
-    COALESCE(p.area, w.file_area)                           AS [Area],
+    CASE
+        WHEN UPPER(REPLACE(REPLACE(TRIM(COALESCE(p.area, w.file_area)), '_', '-'), ' ', '-')) = 'EOL' THEN 'EOL'
+        WHEN UPPER(REPLACE(REPLACE(TRIM(COALESCE(p.area, w.file_area)), '_', '-'), ' ', '-')) = 'FOL' THEN 'FOL'
+        WHEN UPPER(REPLACE(REPLACE(TRIM(COALESCE(p.area, w.file_area)), '_', '-'), ' ', '-')) = 'TMSP' THEN 'TMSP'
+        WHEN UPPER(REPLACE(REPLACE(TRIM(COALESCE(p.area, w.file_area)), '_', '-'), ' ', '-')) IN ('PRE-ASSY', 'PREASSY') THEN 'Pre-Assy'
+        ELSE TRIM(COALESCE(p.area, w.file_area))
+    END AS [Area],
     COALESCE(p.process, w.raw_process)                      AS [Process],
     COALESCE(p.parameter_name, w.raw_parameter)             AS [Parameter],
     w.period_name                                           AS [Period],
@@ -453,7 +459,13 @@ SELECT
     w.chart_name                                            AS [ChartName],
     w.ckc_id                                                AS [Sub SPC Channel],
     w.chart_desc                                            AS [ChartDesc],
-    COALESCE(p.area, w.file_area)                           AS [Area],
+    CASE
+        WHEN UPPER(REPLACE(REPLACE(TRIM(COALESCE(p.area, w.file_area)), '_', '-'), ' ', '-')) = 'EOL' THEN 'EOL'
+        WHEN UPPER(REPLACE(REPLACE(TRIM(COALESCE(p.area, w.file_area)), '_', '-'), ' ', '-')) = 'FOL' THEN 'FOL'
+        WHEN UPPER(REPLACE(REPLACE(TRIM(COALESCE(p.area, w.file_area)), '_', '-'), ' ', '-')) = 'TMSP' THEN 'TMSP'
+        WHEN UPPER(REPLACE(REPLACE(TRIM(COALESCE(p.area, w.file_area)), '_', '-'), ' ', '-')) IN ('PRE-ASSY', 'PREASSY') THEN 'Pre-Assy'
+        ELSE TRIM(COALESCE(p.area, w.file_area))
+    END AS [Area],
     COALESCE(p.process, w.raw_process)                      AS [Process],
     COALESCE(p.parameter_name, w.raw_parameter)             AS [Parameter],
     w.period_name                                           AS [Period],
@@ -601,3 +613,39 @@ DROP VIEW IF EXISTS v_export_comparison;
 CREATE VIEW v_export_comparison AS
 SELECT * FROM model_comparison;
 "#;
+
+pub fn normalize_area(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let key = trimmed.to_ascii_uppercase().replace(['_', ' '], "-");
+    match key.as_str() {
+        "EOL" => ("EOL".to_string(), true),
+        "FOL" => ("FOL".to_string(), true),
+        "TMSP" => ("TMSP".to_string(), true),
+        "PRE-ASSY" | "PREASSY" => ("Pre-Assy".to_string(), true),
+        _ => (trimmed.to_string(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_area;
+
+    #[test]
+    fn test_normalize_area_canonical() {
+        assert_eq!(normalize_area("eol"), ("EOL".to_string(), true));
+        assert_eq!(normalize_area(" Eol "), ("EOL".to_string(), true));
+        assert_eq!(normalize_area("fol"), ("FOL".to_string(), true));
+        assert_eq!(normalize_area("tmsp"), ("TMSP".to_string(), true));
+        assert_eq!(normalize_area("PRE-ASSY"), ("Pre-Assy".to_string(), true));
+        assert_eq!(normalize_area("PREASSY"), ("Pre-Assy".to_string(), true));
+        assert_eq!(normalize_area("PRE ASSY"), ("Pre-Assy".to_string(), true));
+        assert_eq!(normalize_area("pre-assy"), ("Pre-Assy".to_string(), true));
+        assert_eq!(normalize_area("Pre_Assy"), ("Pre-Assy".to_string(), true));
+    }
+
+    #[test]
+    fn test_normalize_area_unknown() {
+        assert_eq!(normalize_area(" XYZ "), ("XYZ".to_string(), false));
+        assert_eq!(normalize_area("ABC"), ("ABC".to_string(), false));
+    }
+}

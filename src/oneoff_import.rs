@@ -45,6 +45,7 @@ pub struct ImportSummary {
     #[allow(dead_code)]
     pub backup_path: Option<String>,
     pub filled_counts: Vec<(String, usize)>,
+    pub unknown_areas: Vec<String>,
 }
 
 pub const TARGET_FIELDS: &[&str] = &[
@@ -385,6 +386,7 @@ pub fn import_one_off_file_with_defaults(
     let mut skipped = 0usize;
     let mut bad_rows = Vec::new();
     let mut filled_map: HashMap<&'static str, usize> = HashMap::new();
+    let mut unknown_areas: Vec<String> = Vec::new();
 
     // Group valid rows by (year, week, area, period_code) per D2
     type GroupKey = (i64, String, String, String);
@@ -402,11 +404,20 @@ pub fn import_one_off_file_with_defaults(
         };
         let k_s = get_val(row, "k_total");
         let area_raw = get_val(row, "area");
-        let area_s = if area_raw.is_empty() {
+        let area_input = if area_raw.is_empty() {
             default_area.unwrap_or("").trim().to_string()
         } else {
             area_raw
         };
+        if area_input.is_empty() {
+            bad_rows.push(BadRow { file_name: file_name.clone(), row_num, reason: "area ว่าง".into() });
+            skipped += 1;
+            continue;
+        }
+        let (area_s, is_canon) = crate::schema::normalize_area(&area_input);
+        if !is_canon && !unknown_areas.contains(&area_s) {
+            unknown_areas.push(area_s.clone());
+        }
 
         let Ok(ch_id) = ch_s.parse::<i64>() else {
             bad_rows.push(BadRow { file_name: file_name.clone(), row_num, reason: format!("ch_id ไม่ใช่ตัวเลข: '{}'", ch_s) });
@@ -632,5 +643,6 @@ pub fn import_one_off_file_with_defaults(
         bad_rows,
         backup_path,
         filled_counts,
+        unknown_areas,
     })
 }

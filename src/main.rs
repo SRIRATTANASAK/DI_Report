@@ -221,6 +221,18 @@ pub fn open_and_init_db(db_path: &Path, cfg: &Config) -> Result<Connection> {
     if has_dim == 0 {
         conn.execute_batch(schema::SCHEMA)?;
         conn.execute_batch(schema::COMPARISON_SCHEMA)?;
+    } else {
+        let has_pre_assy_upper: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM vw_summary_report WHERE Area = 'PRE-ASSY'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_pre_assy_upper > 0 {
+            conn.execute_batch(schema::SCHEMA)?;
+            conn.execute_batch(schema::EXPORT_VIEWS_SQL)?;
+        }
     }
     if let Some(m) = cfg.min_samples {
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('min_samples', ?1)", [m.to_string()])?;
@@ -362,6 +374,9 @@ fn main() -> Result<()> {
                 println!("Filled counts (non-null / {}):", sum.inserted);
                 for (field, cnt) in &sum.filled_counts {
                     println!("  {:<22} {}/{}", field, cnt, sum.inserted);
+                }
+                if !sum.unknown_areas.is_empty() {
+                    println!("WARN: พบชื่อพื้นที่นอกมาตรฐาน (เก็บตามเดิม): {}", sum.unknown_areas.join(", "));
                 }
                 for b in sum.bad_rows.iter().take(20) {
                     println!("  BAD row {} ({}): {}", b.row_num, b.file_name, b.reason);

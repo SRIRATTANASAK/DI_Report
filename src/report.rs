@@ -131,6 +131,14 @@ pub fn print_status(conn: &Connection) -> Result<()> {
         let (y, w, c) = row?;
         println!("  {}-{}: {} rows (vw_summary_report)", y, w, c);
     }
+    let non_std_areas: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT Area) FROM vw_summary_report WHERE Area NOT IN ('EOL', 'FOL', 'Pre-Assy', 'TMSP')",
+        [],
+        |r| r.get(0),
+    )?;
+    if non_std_areas > 0 {
+        println!("WARN: พบชื่อพื้นที่นอกมาตรฐาน {} ค่าใน vw_summary_report", non_std_areas);
+    }
     Ok(())
 }
 
@@ -191,6 +199,14 @@ pub fn run_verify(conn: &Connection) -> Result<()> {
     println!("{}", text);
     if !pass {
         anyhow::bail!("verify FAILED");
+    }
+    let non_std_areas: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT Area) FROM vw_summary_report WHERE Area NOT IN ('EOL', 'FOL', 'Pre-Assy', 'TMSP')",
+        [],
+        |r| r.get(0),
+    )?;
+    if non_std_areas > 0 {
+        println!("WARN: พบชื่อพื้นที่นอกมาตรฐาน {} ค่าใน vw_summary_report", non_std_areas);
     }
     Ok(())
 }
