@@ -1,117 +1,283 @@
-//! CpkDiReport Phase 1: import weekly SPC files, select H -> J -> N, store in SQLite.
-//! Index values are stored exactly as read from the source files.
+//! CpkDiReport — Phase 2A + 2B (CLI + eframe GUI).
+
+mod formula;
+mod gui;
+mod import_db;
 mod ingest;
 mod report;
 mod schema;
 mod xlsx;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Deserialize)]
-pub struct Config {
-    pub data_root: PathBuf,
-    pub year: i32,
-    pub db_path: PathBuf,
-    pub min_samples: f64,
+#[derive(Debug, Deserialize)]
+struct Config {
+    data_root: PathBuf,
+    year: Option<i64>,
+    db_path: PathBuf,
+    min_samples: Option<i64>,
+    min_samples_jn: Option<i64>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            data_root: PathBuf::from(r"D:\OpenBot\001_Deliverable\DI_Data"),
+            year: Some(2026),
+            db_path: PathBuf::from("data/cpk.db"),
+            min_samples: Some(25),
+            min_samples_jn: Some(25),
+        }
+    }
 }
 
 #[derive(Parser)]
-#[command(version, about = "Cpk/DI weekly data import")]
+#[command(name = "CpkDiReport", about = "SPC Cpk & DI Summary System (CLI + GUI)")]
 struct Cli {
-    /// Path of config.toml
-    #[arg(long, global = true, default_value = "config.toml")]
-    config: PathBuf,
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
-enum Command {
-    /// Import one week (--week LW01) or every week (--all)
+enum Cmd {
     Ingest {
-        #[arg(long, conflicts_with = "all")]
+        #[arg(long)]
+        year: Option<i64>,
+        #[arg(long)]
         week: Option<String>,
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        from: Option<i64>,
     },
-    /// Counts per week, aliases used and all warnings
+    Import {
+        #[arg(long)]
+        from_db: Option<PathBuf>,
+        #[arg(long)]
+        comparison: Option<PathBuf>,
+    },
+    Formula {
+        #[command(subcommand)]
+        sub: FormulaCmd,
+    },
     Status,
-    /// Check database consistency; exit code 1 on failure
     Verify,
+    Vacuum,
 }
 
-fn open(cfg: &Config) -> Result<Connection> {
-    if let Some(dir) = cfg.db_path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let db = Connection::open(&cfg.db_path).with_context(|| format!("open {}", cfg.db_path.display()))?;
-    db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
-    db.execute_batch(schema::SCHEMA)?;
-    let old: Option<String> = db
-        .query_row("SELECT value FROM settings WHERE key='min_samples'", [], |r| r.get(0))
-        .optional()?;
-    let new = cfg.min_samples.to_string();
-    if old.as_deref() != Some(new.as_str()) {
-        db.execute("INSERT OR REPLACE INTO settings VALUES ('min_samples', ?1)", params![new])?;
-        let weeks = db
-            .prepare("SELECT week_id FROM dim_week")?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for w in weeks {
-            ingest::rebuild_excluded(&db, &w)?;
+#[derive(Subcommand)]
+enum FormulaCmd {
+    List,
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        expr: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    Set {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        expr: String,
+    },
+    Disable {
+        #[arg(long)]
+        name: String,
+    },
+    Test {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = 10)]
+        rows: usize,
+    },
+}
+
+fn load_config(explicit: Option<&Path>) -> (Config, PathBuf) {
+    if let Some(p) = explicit {
+        if let Ok(txt) = std::fs::read_to_string(p) {
+            if let Ok(cfg) = toml::from_str::<Config>(&txt) {
+                let base = p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                return (cfg, base);
+            }
         }
     }
-    Ok(db)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("config.toml");
+            if let Ok(txt) = std::fs::read_to_string(&p) {
+                if let Ok(cfg) = toml::from_str::<Config>(&txt) {
+                    return (cfg, dir.to_path_buf());
+                }
+            }
+        }
+    }
+    let cwd_cfg = PathBuf::from("config.toml");
+    if let Ok(txt) = std::fs::read_to_string(&cwd_cfg) {
+        if let Ok(cfg) = toml::from_str::<Config>(&txt) {
+            return (cfg, PathBuf::from("."));
+        }
+    }
+    (Config::default(), PathBuf::from("."))
 }
 
-fn load_config(path: &Path) -> Result<Config> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let mut cfg: Config = toml::from_str(&text)?;
-    if cfg.db_path.is_relative() {
-        cfg.db_path = path.parent().unwrap_or(Path::new(".")).join(&cfg.db_path);
+fn resolve_db(cfg: &Config, base: &Path) -> PathBuf {
+    if cfg.db_path.is_absolute() {
+        cfg.db_path.clone()
+    } else {
+        base.join(&cfg.db_path)
     }
-    // The source tree is read-only: refuse to put the database inside it.
-    let norm = |p: &Path| std::path::absolute(p).map(|p| PathBuf::from(p.to_string_lossy().to_lowercase()));
-    if norm(&cfg.db_path)?.starts_with(norm(&cfg.data_root)?) {
-        bail!("db_path must not be inside data_root");
+}
+
+fn open_and_init_db(db_path: &Path, cfg: &Config) -> Result<Connection> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    Ok(cfg)
+    let conn = Connection::open(db_path).with_context(|| format!("ไม่สามารถเปิดฐานข้อมูล: {}", db_path.display()))?;
+    conn.execute_batch(schema::SCHEMA)?;
+    conn.execute_batch(schema::COMPARISON_SCHEMA)?;
+    if let Some(m) = cfg.min_samples {
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('min_samples', ?1)", [m.to_string()])?;
+    }
+    if let Some(m) = cfg.min_samples_jn {
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('min_samples_jn', ?1)", [m.to_string()])?;
+    }
+    formula::seed_system_formulas(&conn)?;
+    Ok(conn)
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = load_config(&cli.config)?;
-    match cli.command {
-        Command::Ingest { week, all } => {
-            let weeks = match (week, all) {
-                (Some(w), false) => {
-                    vec![ingest::parse_week(&w).with_context(|| format!("bad week '{w}', use LW01..LW53"))?]
+    let (cfg, base) = load_config(cli.config.as_deref());
+    let db_path = resolve_db(&cfg, &base);
+
+    let Some(cmd) = cli.cmd else {
+        let _ = open_and_init_db(&db_path, &cfg)?;
+        return gui::run_gui(db_path, cfg.data_root);
+    };
+
+    let mut conn = open_and_init_db(&db_path, &cfg)?;
+
+    match cmd {
+        Cmd::Ingest { year, week, all, from } => {
+            let p_cnt = ingest::ingest_parameters(&mut conn, &cfg.data_root)?;
+            println!("dim_parameters: {} rows", p_cnt);
+            if all {
+                let list = ingest::list_year_weeks(&cfg.data_root, None)?;
+                let mut total = 0usize;
+                for (y, w, _) in list {
+                    if let Some(fy) = from {
+                        if y < fy {
+                            continue;
+                        }
+                    }
+                    let (n, warns) = ingest::ingest_week(&mut conn, &cfg.data_root, y, &w)?;
+                    total += n;
+                    for wn in warns {
+                        println!("WARN: {}", wn);
+                    }
                 }
-                (None, true) => ingest::list_weeks(&cfg)?,
-                _ => bail!("use either --week LWxx or --all"),
-            };
-            let total = std::time::Instant::now();
-            let mut db = open(&cfg)?;
-            ingest::load_parameters(&mut db, &cfg)?;
-            for w in &weeks {
-                let r = ingest::ingest_week(&mut db, &cfg, *w)?;
-                println!(
-                    "{}: imported={} skipped_unchanged={} skipped_files={} time={:.2}s",
-                    r.week_id, r.imported, r.unchanged, r.skipped, r.seconds
-                );
+                println!("ingest --all complete: {} raw rows", total);
+            } else {
+                let y = year.or(cfg.year).unwrap_or(2026);
+                let w = week.context("ต้องระบุ --week เช่น LW01 หรือใช้ --all")?;
+                let (n, warns) = ingest::ingest_week(&mut conn, &cfg.data_root, y, &w)?;
+                for wn in warns {
+                    println!("WARN: {}", wn);
+                }
+                println!("ingest {}/{} complete: {} raw rows", y, w, n);
             }
-            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-            println!("TOTAL weeks={} time={:.2}s", weeks.len(), total.elapsed().as_secs_f64());
         }
-        Command::Status => report::status(&open(&cfg)?)?,
-        Command::Verify => {
-            if !report::verify(&open(&cfg)?)? {
-                std::process::exit(1);
+        Cmd::Import { from_db, comparison } => {
+            if let Some(src) = from_db {
+                let (d, b, f) = import_db::import_from_master_db(&mut conn, &src, &db_path)?;
+                println!("import --from-db: dim_parameters={}, batches={}, fact_spc_raw={}", d, b, f);
             }
+            if let Some(comp) = comparison {
+                let n = import_db::import_comparison_db(&mut conn, &comp, &db_path)?;
+                println!("import --comparison: {} rows inserted", n);
+            }
+            conn.execute_batch("VACUUM;")?;
+        }
+        Cmd::Formula { sub } => match sub {
+            FormulaCmd::List => {
+                let mut stmt = conn.prepare(
+                    "SELECT name, COALESCE(model,'Custom'), version, is_active, is_system, expression FROM formula_registry ORDER BY formula_id",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?;
+                for r in rows {
+                    let (name, model, ver, act, sys, expr) = r?;
+                    println!("{} [{}] v{} active={} sys={} => {}", name, model, ver, act, sys, expr);
+                }
+            }
+            FormulaCmd::Add { name, expr, model } => {
+                formula::add_formula(&conn, &name, &expr, model.as_deref(), None)?;
+                println!("Added formula '{}'", name);
+            }
+            FormulaCmd::Set { name, expr } => {
+                formula::set_formula(&mut conn, &name, &expr)?;
+                println!("Updated formula '{}' (version+1)", name);
+            }
+            FormulaCmd::Disable { name } => {
+                formula::set_formula_active(&conn, &name, false)?;
+                println!("Disabled formula '{}'", name);
+            }
+            FormulaCmd::Test { name, rows } => {
+                let expr_str: String = conn.query_row(
+                    "SELECT expression FROM formula_registry WHERE name = ?1",
+                    [&name],
+                    |r| r.get(0),
+                )?;
+                let expr = formula::parse_expr(&expr_str)?;
+                let mut stmt = conn.prepare(
+                    "SELECT spc_channel, COALESCE(wol,0), COALESCE(col,0), COALESCE(cypress_ilimit,0), COALESCE(cypress_itarget,0)
+                     FROM model_comparison LIMIT ?1",
+                )?;
+                let qrows = stmt.query_map([rows as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, f64>(3)?,
+                        r.get::<_, f64>(4)?,
+                    ))
+                })?;
+                for r in qrows {
+                    let (ch, wol, col, ilim, itar) = r?;
+                    let mut vars = HashMap::new();
+                    vars.insert("wol", wol);
+                    vars.insert("col", col);
+                    vars.insert("ilimit", ilim);
+                    vars.insert("itarget", itar);
+                    match formula::eval_expr(&expr, &vars) {
+                        Ok(v) => println!("ch={} wol={:.4} col={:.4} => {:.9}", ch, wol, col, v),
+                        Err(e) => println!("ch={} Error: {}", ch, e),
+                    }
+                }
+            }
+        },
+        Cmd::Status => report::print_status(&conn)?,
+        Cmd::Verify => report::run_verify(&conn)?,
+        Cmd::Vacuum => {
+            conn.execute_batch("VACUUM;")?;
+            println!("VACUUM complete");
         }
     }
     Ok(())

@@ -1,348 +1,309 @@
-//! Weekly import: file discovery, row mapping, change detection, exclusion list.
-use crate::schema::{Kind, ALIASES, COLUMNS};
-use crate::{xlsx, Config};
-use anyhow::{Context, Result};
-use chrono::{Local, NaiveDate, Weekday};
-use rusqlite::{params, params_from_iter, types::Value, Connection};
+//! Weekly Excel ingest into schema v2 (REQ-D01, D03, D04, D07, D08).
+
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-fn log(db: &Connection, week: &str, file: &str, sha: &str, rows_in: usize, kept: usize, warning: Option<&str>) -> Result<()> {
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    db.execute(
-        "INSERT INTO import_log VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![week, file, sha, rows_in as i64, kept as i64, warning, now],
-    )?;
-    if let Some(w) = warning.filter(|w| *w != "skipped_unchanged") {
-        println!("  [WARN] {week} {file}: {w}");
-    }
-    Ok(())
-}
+use crate::schema::{ALIASES, COLUMNS, Kind};
+use crate::xlsx::{cell_i64, cell_opt_f64, cell_opt_i64, cell_str, read_sheet_rows};
 
-/// Week folders `LWnn` of the configured year, in numeric order.
-pub fn list_weeks(cfg: &Config) -> Result<Vec<u32>> {
-    let dir = cfg.data_root.join(cfg.year.to_string());
-    let mut weeks = Vec::new();
-    for e in std::fs::read_dir(&dir).with_context(|| format!("open {}", dir.display()))? {
-        let e = e?;
-        if e.file_type()?.is_dir() {
-            if let Some(n) = parse_week(&e.file_name().to_string_lossy()) {
-                weeks.push(n);
-            }
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
+        hasher.update(&buf[..n]);
     }
-    weeks.sort_unstable();
-    Ok(weeks)
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
-pub fn parse_week(s: &str) -> Option<u32> {
-    let s = s.to_ascii_uppercase();
-    let d = s.strip_prefix("LW")?;
-    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+pub fn parse_tier_and_area(file_name: &str) -> Option<(String, &'static str, i64, &'static str)> {
+    let lower = file_name.to_ascii_lowercase();
+    let (code, name, prio) = if lower.contains("(h)") {
+        ("H", "7 Days", 1)
+    } else if lower.contains("(j)") {
+        ("J", "30 Days", 2)
+    } else if lower.contains("(n)") {
+        ("N", "90 Days", 3)
+    } else {
         return None;
-    }
-    d.parse().ok().filter(|n| (1..=53).contains(n))
+    };
+    let area = if lower.starts_with("eol") {
+        "EOL"
+    } else if lower.starts_with("fol") {
+        "FOL"
+    } else if lower.starts_with("pre-assy") {
+        "PRE-ASSY"
+    } else if lower.starts_with("tmsp") {
+        "TMSP"
+    } else {
+        "OTHER"
+    };
+    Some((area.to_string(), code, prio, name))
 }
 
-/// "EOL(H).xlsx" -> (process "EOL", tier "H", rank 1)
-fn tier_of(name: &str) -> Option<(String, &'static str, i64)> {
-    let stem = Path::new(name).file_stem()?.to_str()?;
-    let upper = stem.to_ascii_uppercase();
-    for (suffix, tier, rank) in [("(H)", "H", 1), ("(J)", "J", 2), ("(N)", "N", 3)] {
-        if upper.ends_with(suffix) {
-            return Some((stem[..stem.len() - suffix.len()].trim().to_string(), tier, rank));
+pub fn ingest_parameters(conn: &mut Connection, data_root: &Path) -> Result<usize> {
+    let p_path = data_root.join("Parameter.xlsx");
+    if !p_path.exists() {
+        bail!("ไม่พบไฟล์ Parameter.xlsx ที่ {}", p_path.display());
+    }
+    let rows = read_sheet_rows(&p_path, None)?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let headers: Vec<String> = rows[0].iter().map(|c| cell_str(c).trim().to_ascii_lowercase()).collect();
+    let find_col = |name: &str| headers.iter().position(|h| h == name);
+    let idx_ch = find_col("ch_id").context("Parameter.xlsx ไม่มีคอลัมน์ ch_id")?;
+    let idx_area = find_col("area");
+    let idx_param = find_col("parameter.1").or_else(|| find_col("parameter"));
+    let idx_spc = find_col("space_parameter");
+    let idx_a = find_col("a");
+    let idx_cat = find_col("category");
+    let idx_ifx = find_col("ifx category");
+    let idx_wer = find_col("wer");
+    let idx_proc = find_col("process");
+
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM dim_parameters", [])?;
+    let mut count = 0usize;
+    for row in rows.iter().skip(1) {
+        let Some(ch_id) = row.get(idx_ch).and_then(cell_opt_i64) else {
+            continue;
+        };
+        let cat = idx_cat.and_then(|i| row.get(i)).map(cell_str).unwrap_or_default();
+        // REQ-D03: drop ch_id=2694 AND category='B'
+        if ch_id == 2694 && cat.trim().eq_ignore_ascii_case("B") {
+            continue;
         }
+        let area = idx_area.and_then(|i| row.get(i)).map(cell_str).unwrap_or_default();
+        let param_name = idx_param.and_then(|i| row.get(i)).map(cell_str).unwrap_or_default();
+        let spc_param = idx_spc.and_then(|i| row.get(i)).map(cell_str).unwrap_or_default();
+        let a_code = idx_a.and_then(|i| row.get(i)).map(cell_str).unwrap_or_default();
+        let ifx_cat = idx_ifx.and_then(|i| row.get(i)).map(cell_str).unwrap_or_default();
+        let wer = idx_wer.and_then(|i| row.get(i)).map(cell_str).unwrap_or_default();
+        let wer_num = wer.trim().parse::<i64>().ok();
+        let proc = idx_proc.and_then(|i| row.get(i)).map(cell_str).unwrap_or_default();
+
+        tx.execute(
+            "INSERT INTO dim_parameters (ch_id, area, parameter_name, space_parameter, area_code, category, ifx_category, wer, wer_numeric, process)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![ch_id, area, param_name, spc_param, a_code, cat, ifx_cat, wer, wer_num, proc],
+        )?;
+        count += 1;
+    }
+    tx.commit()?;
+    Ok(count)
+}
+
+pub fn find_week_dir(data_root: &Path, year: i64, week: &str) -> Option<PathBuf> {
+    let p1 = data_root.join(year.to_string()).join(week);
+    if p1.is_dir() {
+        return Some(p1);
+    }
+    let p2 = data_root.join(format!("{}_Cpk_DI", year)).join(week);
+    if p2.is_dir() {
+        return Some(p2);
     }
     None
 }
 
-pub fn load_parameters(db: &mut Connection, cfg: &Config) -> Result<()> {
-    let path = cfg.data_root.join(cfg.year.to_string()).join("Parameter.xlsx");
-    let (bytes, sha) = xlsx::load(&path)?;
-    let sheet = xlsx::sheet(&bytes, Some("Sheet1"))?;
-    let col = |h: &str| -> Result<usize> {
-        sheet.headers.iter().position(|x| x == h).with_context(|| format!("Parameter.xlsx: missing column {h}"))
-    };
-    let id = col("ch_id")?;
-    let cols = ["Area", "Parameter.1", "SPACE_Parameter", "A", "Category", "IFX Category", "WER", "Process"]
-        .iter()
-        .map(|h| col(h))
-        .collect::<Result<Vec<_>>>()?;
-    let tx = db.transaction()?;
-    tx.execute("DELETE FROM dim_parameter", [])?;
-    let (mut kept, mut invalid, mut dup) = (0, 0, 0);
-    for (_, row) in &sheet.rows {
-        let Some(ch) = xlsx::integer(&row[id]) else {
-            invalid += 1;
+pub fn list_year_weeks(data_root: &Path, year_filter: Option<i64>) -> Result<Vec<(i64, String, PathBuf)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(data_root)? {
+        let entry = entry?;
+        if !entry.path().is_dir() {
             continue;
-        };
-        let mut v = vec![Value::Integer(ch)];
-        v.extend(cols.iter().map(|&i| xlsx::text(&row[i]).map(Value::Text).unwrap_or(Value::Null)));
-        if tx.execute("INSERT OR IGNORE INTO dim_parameter VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params_from_iter(v))? == 1 {
-            kept += 1;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let yr: Option<i64> = if let Ok(y) = name.parse::<i64>() {
+            Some(y)
+        } else if let Some(prefix) = name.strip_suffix("_Cpk_DI") {
+            prefix.parse::<i64>().ok()
         } else {
-            dup += 1;
-        }
-    }
-    let warning = (invalid + dup > 0)
-        .then(|| format!("{invalid} rows with invalid ch_id, {dup} duplicate ch_id rows (first kept)"));
-    tx.execute("DELETE FROM import_log WHERE week_id='*'", [])?;
-    log(&tx, "*", "Parameter.xlsx", &sha, sheet.rows.len(), kept, warning.as_deref())?;
-    tx.commit()?;
-    Ok(())
-}
-
-pub struct WeekResult {
-    pub week_id: String,
-    pub imported: usize,
-    pub unchanged: usize,
-    pub skipped: usize,
-    pub seconds: f64,
-}
-
-pub fn ingest_week(db: &mut Connection, cfg: &Config, week: u32) -> Result<WeekResult> {
-    let started = Instant::now();
-    let folder = format!("LW{week:02}");
-    let week_id = format!("{}-{folder}", cfg.year);
-    let dir = cfg.data_root.join(cfg.year.to_string()).join(&folder);
-    let monday = NaiveDate::from_isoywd_opt(cfg.year, week, Weekday::Mon).context("invalid ISO week")?;
-    let sunday = NaiveDate::from_isoywd_opt(cfg.year, week, Weekday::Sun).context("invalid ISO week")?;
-
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .with_context(|| format!("open {}", dir.display()))?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<_>>()?;
-    files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")));
-    files.sort();
-
-    let tx = db.transaction()?;
-    tx.execute(
-        "INSERT OR REPLACE INTO dim_week VALUES (?1,?2,?3,?4,?5)",
-        params![week_id, cfg.year, week, monday.to_string(), sunday.to_string()],
-    )?;
-    let mut res = WeekResult { week_id: week_id.clone(), imported: 0, unchanged: 0, skipped: 0, seconds: 0.0 };
-    let mut tiers_seen = HashSet::new();
-
-    for path in &files {
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let Some((process, tier, rank)) = tier_of(&name).filter(|_| !name.starts_with("~$")) else {
-            skip_untiered(&tx, &week_id, path, &name)?;
-            res.skipped += 1;
-            continue;
+            None
         };
-        tiers_seen.insert((process.to_ascii_lowercase(), tier));
-        let (bytes, sha) = xlsx::load(path)?;
-        let same: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM raw_rows WHERE week_id=?1 AND src_file=?2 AND file_sha256=?3",
-            params![week_id, name, sha],
-            |r| r.get(0),
-        )?;
-        if same > 0 {
-            log(&tx, &week_id, &name, &sha, 0, 0, Some("skipped_unchanged"))?;
-            res.unchanged += 1;
-            continue;
-        }
-        let sheet = xlsx::sheet(&bytes, None).with_context(|| format!("{week_id} {name}"))?;
-        if !sheet.headers.iter().any(|h| h == "ch_id") {
-            log(&tx, &week_id, &name, &sha, sheet.rows.len(), 0, Some("file skipped: no ch_id column"))?;
-            res.skipped += 1;
-            continue;
-        }
-        // A changed file replaces only its own rows (SPEC §3.5).
-        let replaced = tx.execute("DELETE FROM raw_rows WHERE week_id=?1 AND src_file=?2", params![week_id, name])?;
-        tx.execute("DELETE FROM excluded WHERE week_id=?1 AND src_file=?2", params![week_id, name])?;
-        let mut warnings = Vec::new();
-        if replaced > 0 {
-            warnings.push(format!("file changed: {replaced} old rows replaced"));
-        }
-        if process.eq_ignore_ascii_case("pre-assy") && process != "PRE-ASSY" {
-            warnings.push(format!("process name spelled '{process}' (compared as 'pre-assy')"));
-        }
-        let kept = insert_rows(&tx, &week_id, &name, &sha, tier, rank, &sheet, &mut warnings)?;
-        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-        log(&tx, &week_id, &name, &sha, sheet.rows.len(), kept, warning.as_deref())?;
-        res.imported += 1;
-    }
-
-    if tiers_seen.len() != 12 {
-        let w = format!("expected 12 tier files (4 processes x H/J/N), found {}", tiers_seen.len());
-        log(&tx, &week_id, "(folder)", "", 0, 0, Some(&w))?;
-    }
-    if res.imported > 0 {
-        warn_same_tier_duplicates(&tx, &week_id)?;
-    }
-    rebuild_excluded(&tx, &week_id)?;
-    tx.commit()?;
-    res.seconds = started.elapsed().as_secs_f64();
-    Ok(res)
-}
-
-fn skip_untiered(db: &Connection, week_id: &str, path: &Path, name: &str) -> Result<()> {
-    let mut warning = "file skipped: no (H)/(J)/(N) in file name".to_string();
-    let mut sha = String::new();
-    // Also report a missing ch_id column; an unreadable extra file must not stop the week.
-    let read = xlsx::load(path).and_then(|(bytes, s)| {
-        sha = s;
-        xlsx::sheet(&bytes, None)
-    });
-    match read {
-        Ok(s) if !s.headers.iter().any(|h| h == "ch_id") => warning.push_str("; first sheet has no ch_id column"),
-        Ok(_) => {}
-        Err(e) => warning.push_str(&format!("; could not read: {e}")),
-    }
-    log(db, week_id, name, &sha, 0, 0, Some(&warning))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn insert_rows(
-    db: &Connection,
-    week_id: &str,
-    file: &str,
-    sha: &str,
-    tier: &str,
-    rank: i64,
-    sheet: &xlsx::Sheet,
-    warnings: &mut Vec<String>,
-) -> Result<usize> {
-    let mut index: HashMap<&str, usize> = HashMap::new();
-    for (i, h) in sheet.headers.iter().enumerate() {
-        index.entry(h.as_str()).or_insert(i);
-    }
-    for &(variant, canonical) in ALIASES {
-        if let (false, Some(&i)) = (index.contains_key(canonical), index.get(variant)) {
-            index.insert(canonical, i);
-            db.execute(
-                "INSERT OR REPLACE INTO settings VALUES (?1, ?2)",
-                params![format!("alias_used:{variant}"), canonical],
-            )?;
-        }
-    }
-    let ch_col = index["ch_id"];
-    let sub_col = index.get("ckc_id").copied();
-    if sub_col.is_none() {
-        warnings.push("no ckc_id column: sub_channel set to 0".into());
-    }
-    if !index.contains_key("k(tot)") {
-        warnings.push("no k(tot) column: rows cannot be selected".into());
-    }
-    let mapped: Vec<Option<usize>> = COLUMNS.iter().map(|(h, _, _)| index.get(h).copied()).collect();
-    let used: HashSet<usize> = mapped.iter().flatten().copied().chain([ch_col]).chain(sub_col).collect();
-
-    const FIXED: &str = "week_id,tier,tier_rank,src_file,src_row,file_sha256,row_hash,ch_id,sub_channel,extra_json";
-    let names = COLUMNS.iter().map(|c| c.1).collect::<Vec<_>>().join(",");
-    let marks = vec!["?"; FIXED.split(',').count() + COLUMNS.len()].join(",");
-    let mut stmt = db.prepare(&format!("INSERT INTO raw_rows ({FIXED},{names}) VALUES ({marks})"))?;
-
-    let (mut kept, mut invalid, mut blank_sub) = (0, 0, 0);
-    for (row_no, row) in &sheet.rows {
-        let Some(ch) = xlsx::integer(&row[ch_col]) else {
-            db.execute(
-                "INSERT INTO excluded VALUES (?1,?2,NULL,NULL,NULL,'invalid_ch_id')",
-                params![week_id, file],
-            )?;
-            invalid += 1;
-            continue;
-        };
-        let sub = sub_col.and_then(|i| xlsx::integer(&row[i])).unwrap_or_else(|| {
-            blank_sub += 1;
-            0
-        });
-        let mut extra = serde_json::Map::new();
-        for (i, h) in sheet.headers.iter().enumerate() {
-            if !used.contains(&i) {
-                if let Some(v) = xlsx::text(&row[i]) {
-                    let key = if h.is_empty() { format!("column_{}", i + 1) } else { h.clone() };
-                    extra.insert(key, v.into());
-                }
+        let Some(y) = yr else { continue };
+        if let Some(yf) = year_filter {
+            if y != yf {
+                continue;
             }
         }
-        let mut hash = Sha256::new();
-        for c in row {
-            hash.update(xlsx::text(c).unwrap_or_default());
-            hash.update([0x1f]);
+        for w_entry in std::fs::read_dir(entry.path())? {
+            let w_entry = w_entry?;
+            if !w_entry.path().is_dir() {
+                continue;
+            }
+            let wname = w_entry.file_name().to_string_lossy().to_string();
+            if wname.to_ascii_uppercase().starts_with("LW") {
+                out.push((y, wname, w_entry.path()));
+            }
         }
-        let mut mapped_values: Vec<Value> = Vec::with_capacity(COLUMNS.len());
-        for (&(header, _, kind), col) in COLUMNS.iter().zip(&mapped) {
-            let cell = col.map(|i| &row[i]);
-            mapped_values.push(match (kind, cell) {
-                (_, None) => Value::Null,
-                (Kind::Text, Some(c)) => xlsx::text(c).map(Value::Text).unwrap_or(Value::Null),
-                (Kind::Real, Some(c)) => match xlsx::number(c) {
-                    Some(n) => Value::Real(n),
-                    None => {
-                        // Non-numeric text such as "n/a (#=0)": NULL in the column, original kept.
-                        if let Some(t) = xlsx::text(c) {
-                            extra.insert(header.to_string(), t.into());
-                        }
-                        Value::Null
-                    }
-                },
-            });
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    Ok(out)
+}
+
+pub fn ingest_week(conn: &mut Connection, data_root: &Path, year: i64, week: &str) -> Result<(usize, Vec<String>)> {
+    let mode: String = conn
+        .query_row("SELECT value FROM settings WHERE key='source_mode'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "empty".to_string());
+    if mode == "from_db" {
+        bail!("ฐานข้อมูลนี้ถูกนำเข้าจาก --from-db ห้าม ingest Excel ทับ (REQ-D08)");
+    }
+
+    let dup_week: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM fact_spc_raw WHERE report_year = ?1 AND report_week = ?2",
+        params![year, week],
+        |r| r.get(0),
+    )?;
+    if dup_week > 0 {
+        bail!("ปี {} สัปดาห์ {} มีข้อมูลอยู่ในฐานข้อมูลแล้ว ({} แถว) — ปฏิเสธการนำเข้าซ้ำ (REQ-D08)", year, week, dup_week);
+    }
+
+    let week_dir = find_week_dir(data_root, year, week)
+        .ok_or_else(|| anyhow::anyhow!("ไม่พบโฟลเดอร์ข้อมูลสำหรับปี {} สัปดาห์ {}", year, week))?;
+
+    let week_num: i64 = week.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0);
+    let yw_key = year * 100 + week_num;
+
+    let mut warnings = Vec::new();
+    let mut total_rows = 0usize;
+
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&week_dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("xlsx")).unwrap_or(false))
+        .collect();
+    files.sort();
+
+    let alias_map: HashMap<String, String> = ALIASES
+        .iter()
+        .map(|(a, b)| (a.to_ascii_lowercase(), b.to_ascii_lowercase()))
+        .collect();
+    let col_map: HashMap<String, (&str, Kind)> = COLUMNS
+        .iter()
+        .map(|(h, db, k)| (h.to_ascii_lowercase(), (*db, *k)))
+        .collect();
+
+    for fpath in files {
+        let fname = fpath.file_name().unwrap().to_string_lossy().to_string();
+        if fname.to_ascii_lowercase().starts_with("cpk_and_di_") {
+            continue;
         }
-        let mut all = vec![
-            Value::Text(week_id.into()),
-            Value::Text(tier.into()),
-            Value::Integer(rank),
-            Value::Text(file.into()),
-            Value::Integer(i64::from(*row_no)),
-            Value::Text(sha.into()),
-            Value::Text(xlsx::hex(&hash.finalize())),
-            Value::Integer(ch),
-            Value::Integer(sub),
-            if extra.is_empty() { Value::Null } else { Value::Text(serde_json::Value::Object(extra).to_string()) },
+        let Some((area, period_code, period_prio, period_name)) = parse_tier_and_area(&fname) else {
+            warnings.push(format!("{}/{}: ข้าม {} (ไม่มี (H/J/N))", year, week, fname));
+            continue;
+        };
+
+        let sha = sha256_file(&fpath)?;
+        let rows = read_sheet_rows(&fpath, None)?;
+        if rows.is_empty() {
+            continue;
+        }
+        let raw_headers: Vec<String> = rows[0]
+            .iter()
+            .map(|c| {
+                let h = cell_str(c).trim().to_ascii_lowercase();
+                alias_map.get(&h).cloned().unwrap_or(h)
+            })
+            .collect();
+
+        let Some(idx_ch) = raw_headers.iter().position(|h| h == "ch_id") else {
+            warnings.push(format!("{}/{}: ข้าม {} (ไม่มีคอลัมน์ ch_id)", year, week, fname));
+            continue;
+        };
+        let idx_ckc = raw_headers.iter().position(|h| h == "ckc_id");
+
+        let mut mapped_cols: Vec<(usize, &str, Kind)> = Vec::new();
+        for (i, h) in raw_headers.iter().enumerate() {
+            if let Some(&(db_col, kind)) = col_map.get(h.as_str()) {
+                mapped_cols.push((i, db_col, kind));
+            }
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO ingestion_batches (report_year, report_week, week_number, year_week_key, file_area, period_code, period_name, period_priority, source_file_name, source_file_path, file_sha256, row_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![year, week, week_num, yw_key, area, period_code, period_name, period_prio, fname, fpath.to_string_lossy().as_ref(), sha, (rows.len() - 1) as i64],
+        )?;
+        let batch_id = tx.last_insert_rowid();
+
+        let mut col_names = vec![
+            "batch_id", "report_year", "report_week", "year_week_key", "file_area",
+            "period_code", "period_name", "period_priority", "source_file_name", "src_row",
+            "ch_id", "ckc_id", "merged_key",
         ];
-        all.append(&mut mapped_values);
-        stmt.execute(params_from_iter(all))?;
-        kept += 1;
-    }
-    if invalid > 0 {
-        warnings.push(format!("invalid_ch_id: {invalid} row(s) skipped"));
-    }
-    if blank_sub > 0 {
-        warnings.push(format!("blank sub_channel in {blank_sub} row(s): set to 0"));
-    }
-    Ok(kept)
-}
+        for &(_, db_col, _) in &mapped_cols {
+            col_names.push(db_col);
+        }
+        let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{}", i)).collect();
+        let sql = format!(
+            "INSERT INTO fact_spc_raw ({}) VALUES ({})",
+            col_names.join(", "),
+            placeholders.join(", ")
+        );
 
-fn warn_same_tier_duplicates(db: &Connection, week_id: &str) -> Result<()> {
-    let mut stmt = db.prepare(
-        "SELECT tier, ch_id, sub_channel, COUNT(*), group_concat(src_file || ':' || src_row, ', ')
-         FROM raw_rows WHERE week_id=?1 GROUP BY tier_rank, ch_id, sub_channel HAVING COUNT(*)>1
-         ORDER BY tier_rank, ch_id, sub_channel",
-    )?;
-    let found = stmt
-        .query_map([week_id], |r| {
-            Ok(format!(
-                "same-tier duplicate tier={} ch_id={} sub={} x{} [{}]: first by src_file,src_row is used",
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for w in found {
-        log(db, week_id, "(duplicate)", "", 0, 0, Some(&w))?;
-    }
-    Ok(())
-}
+        let mut kept = 0usize;
+        {
+            let mut stmt = tx.prepare(&sql)?;
+            for (r_idx, row) in rows.iter().enumerate().skip(1) {
+                let ch_id = row.get(idx_ch).and_then(cell_opt_i64);
+                let ckc_id = idx_ckc.and_then(|i| row.get(i)).map(|c| cell_i64(c, 0)).unwrap_or(0);
+                let merged_key = ch_id.map(|c| format!("{}_{}", c, ckc_id));
 
-/// One `excluded` row per channel that passes in no tier. Row-level invalid_ch_id entries are kept.
-pub fn rebuild_excluded(db: &Connection, week_id: &str) -> Result<()> {
-    db.execute("DELETE FROM excluded WHERE week_id=?1 AND reason<>'invalid_ch_id'", [week_id])?;
-    db.execute(
-        "INSERT INTO excluded
-         SELECT week_id, NULL, ch_id, sub_channel, MAX(k_total),
-                'below_threshold (k H=' || COALESCE(MAX(CASE WHEN tier='H' THEN k_total END),'-')
-                || ' J=' || COALESCE(MAX(CASE WHEN tier='J' THEN k_total END),'-')
-                || ' N=' || COALESCE(MAX(CASE WHEN tier='N' THEN k_total END),'-') || ')'
-         FROM raw_rows WHERE week_id=?1
-         GROUP BY week_id, ch_id, sub_channel
-         HAVING COALESCE(SUM(k_total > (SELECT CAST(value AS REAL) FROM settings WHERE key='min_samples')),0)=0",
-        [week_id],
+                let mut vals: Vec<rusqlite::types::Value> = vec![
+                    batch_id.into(),
+                    year.into(),
+                    week.to_string().into(),
+                    yw_key.into(),
+                    area.clone().into(),
+                    period_code.to_string().into(),
+                    period_name.to_string().into(),
+                    period_prio.into(),
+                    fname.clone().into(),
+                    (r_idx as i64 + 1).into(),
+                    ch_id.into(),
+                    ckc_id.into(),
+                    merged_key.into(),
+                ];
+                for &(ci, _, kind) in &mapped_cols {
+                    let cell = row.get(ci);
+                    let v: rusqlite::types::Value = match (cell, kind) {
+                        (Some(c), Kind::Text) => {
+                            let s = cell_str(c);
+                            if s.is_empty() { rusqlite::types::Value::Null } else { s.into() }
+                        }
+                        (Some(c), Kind::Real) => cell_opt_f64(c).into(),
+                        (Some(c), Kind::Int) => cell_opt_i64(c).into(),
+                        (None, _) => rusqlite::types::Value::Null,
+                    };
+                    vals.push(v);
+                }
+                stmt.execute(rusqlite::params_from_iter(vals))?;
+                kept += 1;
+            }
+        }
+        tx.execute(
+            "INSERT INTO import_log (report_year, report_week, src_file, file_sha256, rows_in, rows_kept, warning)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![year, week, fname, sha, (rows.len() - 1) as i64, kept as i64, ""],
+        )?;
+        tx.commit()?;
+        total_rows += kept;
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('source_mode', 'excel')",
+        [],
     )?;
-    Ok(())
+    let _ = HashSet::<String>::new();
+    Ok((total_rows, warnings))
 }

@@ -1,71 +1,60 @@
-//! Read-only .xlsx access.
+//! Excel (.xlsx) reader helpers using calamine.
+
 use anyhow::{Context, Result};
-use calamine::{Data, Reader, Xlsx};
-use sha2::{Digest, Sha256};
-use std::io::Cursor;
+use calamine::{open_workbook_auto, Data, Reader};
 use std::path::Path;
 
-pub struct Sheet {
-    pub headers: Vec<String>,
-    /// (Excel row number, cells)
-    pub rows: Vec<(u32, Vec<Data>)>,
-}
-
-/// The file is loaded into memory so the source is only ever opened for reading.
-pub fn load(path: &Path) -> Result<(Vec<u8>, String)> {
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let sha = hex(&Sha256::digest(&bytes));
-    Ok((bytes, sha))
-}
-
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// Reads the named sheet, or the first sheet when `name` is None.
-pub fn sheet(bytes: &[u8], name: Option<&str>) -> Result<Sheet> {
-    let mut wb: Xlsx<_> = Xlsx::new(Cursor::new(bytes))?;
-    let name = match name {
-        Some(n) => n.to_string(),
-        None => wb.sheet_names().first().cloned().context("workbook has no sheet")?,
+pub fn read_sheet_rows(path: &Path, sheet_name: Option<&str>) -> Result<Vec<Vec<Data>>> {
+    let mut wb = open_workbook_auto(path).with_context(|| format!("เปิดไฟล์ Excel ไม่ได้: {}", path.display()))?;
+    let name = match sheet_name {
+        Some(s) => s.to_string(),
+        None => wb
+            .sheet_names()
+            .first()
+            .cloned()
+            .context("ไม่พบชีตในไฟล์ Excel")?,
     };
-    let range = wb.worksheet_range(&name).with_context(|| format!("sheet {name}"))?;
-    let first_row = range.start().map(|s| s.0).unwrap_or(0);
-    let mut it = range.rows().enumerate();
-    let headers = match it.next() {
-        Some((_, r)) => r.iter().map(|c| text(c).unwrap_or_default().trim().to_string()).collect(),
-        None => Vec::new(),
-    };
-    let rows = it
-        .filter(|(_, r)| r.iter().any(|c| text(c).is_some()))
-        .map(|(i, r)| (first_row + i as u32 + 1, r.to_vec()))
-        .collect();
-    Ok(Sheet { headers, rows })
+    let range = wb.worksheet_range(&name)?;
+    Ok(range.rows().map(|r| r.to_vec()).collect())
 }
 
-/// Cell as text; None when empty.
-pub fn text(c: &Data) -> Option<String> {
-    let s = match c {
-        Data::Empty => return None,
-        Data::String(s) => s.clone(),
-        Data::DateTime(d) => d.as_f64().to_string(),
-        other => other.to_string(),
-    };
-    (!s.trim().is_empty()).then_some(s)
+pub fn cell_str(c: &Data) -> String {
+    match c {
+        Data::Empty => String::new(),
+        Data::String(s) => s.trim().to_string(),
+        Data::Float(f) => {
+            if f.fract() == 0.0 {
+                format!("{}", *f as i64)
+            } else {
+                f.to_string()
+            }
+        }
+        Data::Int(i) => i.to_string(),
+        Data::Bool(b) => b.to_string(),
+        Data::DateTime(dt) => dt.to_string(),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
+        Data::Error(e) => format!("{:?}", e),
+    }
 }
 
-/// Cell as number; None when empty or not numeric.
-pub fn number(c: &Data) -> Option<f64> {
+pub fn cell_opt_f64(c: &Data) -> Option<f64> {
     match c {
         Data::Float(f) => Some(*f),
         Data::Int(i) => Some(*i as f64),
         Data::String(s) => s.trim().parse::<f64>().ok(),
-        Data::DateTime(d) => Some(d.as_f64()),
         _ => None,
     }
-    .filter(|f| f.is_finite())
 }
 
-pub fn integer(c: &Data) -> Option<i64> {
-    number(c).filter(|f| f.fract() == 0.0).map(|f| f as i64)
+pub fn cell_opt_i64(c: &Data) -> Option<i64> {
+    match c {
+        Data::Int(i) => Some(*i),
+        Data::Float(f) => Some(f.round() as i64),
+        Data::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+pub fn cell_i64(c: &Data, default: i64) -> i64 {
+    cell_opt_i64(c).unwrap_or(default)
 }

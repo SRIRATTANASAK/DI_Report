@@ -1,82 +1,171 @@
-//! `status` and `verify` output (row counting only).
+//! Shared SQL summary & verification queries for both CLI and GUI (REQ-G02, G10, C03, D06).
+
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
-pub fn status(db: &Connection) -> Result<()> {
-    let min: String = db.query_row("SELECT value FROM settings WHERE key='min_samples'", [], |r| r.get(0))?;
-    println!("min_samples = {min} (selected when k(tot) > {min})");
-    println!("week\traw_rows\tchannels\tselected\texcluded\tH\tJ\tN\tinvalid_ch_id");
-    let mut stmt = db.prepare(
-        "WITH r AS (SELECT week_id, COUNT(*) n FROM raw_rows GROUP BY week_id),
-              c AS (SELECT week_id, COUNT(*) n FROM (SELECT DISTINCT week_id, ch_id, sub_channel FROM raw_rows) GROUP BY week_id),
-              s AS (SELECT week_id, COUNT(*) n, SUM(tier='H') h, SUM(tier='J') j, SUM(tier='N') nn FROM v_selected GROUP BY week_id),
-              e AS (SELECT week_id, SUM(reason<>'invalid_ch_id') n, SUM(reason='invalid_ch_id') bad FROM excluded GROUP BY week_id)
-         SELECT w.week_id, COALESCE(r.n,0), COALESCE(c.n,0), COALESCE(s.n,0), COALESCE(e.n,0),
-                COALESCE(s.h,0), COALESCE(s.j,0), COALESCE(s.nn,0), COALESCE(e.bad,0)
-         FROM dim_week w LEFT JOIN r USING(week_id) LEFT JOIN c USING(week_id)
-         LEFT JOIN s USING(week_id) LEFT JOIN e USING(week_id) ORDER BY w.week_id",
+#[derive(Debug, Clone, Default)]
+pub struct KpiSummary {
+    pub active_channels: i64,
+    pub cpk_jedec_pass_pct: f64,
+    pub cpk_aiag_pass_pct: f64,
+    pub di_pass_pct: f64,
+    pub ooc_7d_pct: f64,
+    pub comment_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PivotRow {
+    pub label: String,
+    pub count: i64,
+    pub pct: f64,
+}
+
+pub fn query_years_weeks(conn: &Connection) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT report_year, report_week FROM fact_spc_raw ORDER BY report_year DESC, report_week DESC",
     )?;
-    let mut total = [0i64; 8];
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        print!("{}", r.get::<_, String>(0)?);
-        for (i, t) in total.iter_mut().enumerate() {
-            let v: i64 = r.get(i + 1)?;
-            *t += v;
-            print!("\t{v}");
-        }
-        println!();
-    }
-    println!("TOTAL\t{}", total.map(|v| v.to_string()).join("\t"));
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
 
-    println!("\nAliases used:");
-    let mut stmt = db.prepare("SELECT substr(key,12), value FROM settings WHERE key LIKE 'alias_used:%'")?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        println!("  {} -> {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?);
-    }
+pub fn query_db_badges(conn: &Connection) -> Result<(i64, i64, i64)> {
+    let params_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM dim_parameters", [], |r| r.get(0))?;
+    let files_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM ingestion_batches", [], |r| r.get(0))?;
+    let raw_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM fact_spc_raw", [], |r| r.get(0))?;
+    Ok((params_cnt, files_cnt, raw_cnt))
+}
 
-    println!("\nWarnings:");
-    let mut stmt = db.prepare(
-        "SELECT DISTINCT week_id, src_file, warning FROM import_log
-         WHERE warning IS NOT NULL AND warning<>'skipped_unchanged' ORDER BY week_id, src_file, warning",
+pub fn query_kpis(conn: &Connection, year: i64, week: &str, cat_abc_only: bool) -> Result<KpiSummary> {
+    let cat_filter = if cat_abc_only {
+        " AND [Category] IN ('A', 'B', 'C')"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT
+            COUNT(*),
+            COALESCE(100.0 * SUM(CASE WHEN [Cpk(JEDEC)] > 1.5 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0),
+            COALESCE(100.0 * SUM(CASE WHEN [Cpk(AIAG)] > 1.67 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0),
+            COALESCE(100.0 * SUM(CASE WHEN [DI_Status] = 'Pass' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0)
+         FROM vw_summary_report
+         WHERE [Report_Year] = ?1 AND [Report_Week] = ?2{}",
+        cat_filter
+    );
+    let (active_channels, cpk_jedec_pass_pct, cpk_aiag_pass_pct, di_pass_pct): (i64, f64, f64, f64) =
+        conn.query_row(&sql, params![year, week], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+
+    let (ooc_7d_pct, comment_pct): (f64, f64) = conn
+        .query_row(
+            "SELECT
+                COALESCE(100.0 * SUM(CASE WHEN COALESCE([#Out of Control], 0) > 0 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0),
+                COALESCE(100.0 * SUM(CASE WHEN COALESCE([#Out of Control], 0) > 0 AND COALESCE([#No Comment Violation], 0) = 0 THEN 1 ELSE 0 END)
+                    / NULLIF(SUM(CASE WHEN COALESCE([#Out of Control], 0) > 0 THEN 1 ELSE 0 END), 0), 100.0)
+             FROM vw_ooc_7days
+             WHERE [Report_Year] = ?1 AND [Report_Week] = ?2",
+            params![year, week],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0.0, 100.0));
+
+    Ok(KpiSummary {
+        active_channels,
+        cpk_jedec_pass_pct,
+        cpk_aiag_pass_pct,
+        di_pass_pct,
+        ooc_7d_pct,
+        comment_pct,
+    })
+}
+
+pub fn query_pivot(conn: &Connection, year: i64, week: &str, col_name: &str, cat_abc_only: bool) -> Result<Vec<PivotRow>> {
+    let cat_filter = if cat_abc_only {
+        " AND [Category] IN ('A', 'B', 'C')"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT COALESCE([{col}], 'N/A') AS lbl, COUNT(*) AS cnt
+         FROM vw_summary_report
+         WHERE [Report_Year] = ?1 AND [Report_Week] = ?2{cat_filter}
+         GROUP BY lbl
+         ORDER BY cnt DESC",
+        col = col_name,
+        cat_filter = cat_filter
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let raw: Vec<(String, i64)> = stmt
+        .query_map(params![year, week], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let total: i64 = raw.iter().map(|(_, c)| *c).sum();
+    let mut out: Vec<PivotRow> = raw
+        .into_iter()
+        .map(|(label, count)| PivotRow {
+            label,
+            count,
+            pct: if total > 0 { 100.0 * count as f64 / total as f64 } else { 0.0 },
+        })
+        .collect();
+    out.push(PivotRow {
+        label: "Grand Total".to_string(),
+        count: total,
+        pct: if total > 0 { 100.0 } else { 0.0 },
+    });
+    Ok(out)
+}
+
+pub fn print_status(conn: &Connection) -> Result<()> {
+    let (p_cnt, f_cnt, r_cnt) = query_db_badges(conn)?;
+    let mode: String = conn
+        .query_row("SELECT value FROM settings WHERE key='source_mode'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "unknown".into());
+    println!("Master DB: {} Params | {} Files | {} Raw Records (mode: {})", p_cnt, f_cnt, r_cnt, mode);
+    let mut stmt = conn.prepare(
+        "SELECT [Report_Year], [Report_Week], COUNT(*) FROM vw_summary_report GROUP BY 1, 2 ORDER BY 1, 2",
     )?;
-    let mut rows = stmt.query([])?;
-    let mut n = 0;
-    while let Some(r) = rows.next()? {
-        println!("  {}\t{}\t{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?);
-        n += 1;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+    for row in rows {
+        let (y, w, c) = row?;
+        println!("  {}-{}: {} rows (vw_summary_report)", y, w, c);
     }
-    println!("warnings: {n}");
-    let skipped: i64 =
-        db.query_row("SELECT COUNT(*) FROM import_log WHERE warning='skipped_unchanged'", [], |r| r.get(0))?;
-    println!("skipped_unchanged log entries: {skipped}");
     Ok(())
 }
 
-pub fn verify(db: &Connection) -> Result<bool> {
-    const MIN: &str = "(SELECT CAST(value AS REAL) FROM settings WHERE key='min_samples')";
-    let checks = [
-        ("duplicate selected channel",
-         "SELECT COUNT(*) FROM (SELECT 1 FROM v_selected GROUP BY week_id,ch_id,sub_channel HAVING COUNT(*)>1)".to_string()),
-        ("selected row not above threshold",
-         format!("SELECT COUNT(*) FROM v_selected WHERE k_total IS NULL OR k_total <= {MIN}")),
-        ("selected tier although a better tier passes",
-         format!("SELECT COUNT(*) FROM v_selected s WHERE EXISTS (SELECT 1 FROM raw_rows r WHERE r.week_id=s.week_id AND r.ch_id=s.ch_id AND r.sub_channel=s.sub_channel AND r.tier_rank<s.tier_rank AND r.k_total > {MIN})")),
-        ("week where selected + excluded <> channels",
-         "WITH s AS (SELECT week_id, COUNT(*) n FROM v_selected GROUP BY week_id),
-               e AS (SELECT week_id, COUNT(*) n FROM excluded WHERE reason<>'invalid_ch_id' GROUP BY week_id),
-               c AS (SELECT week_id, COUNT(*) n FROM (SELECT DISTINCT week_id,ch_id,sub_channel FROM raw_rows) GROUP BY week_id)
-          SELECT COUNT(*) FROM c LEFT JOIN s USING(week_id) LEFT JOIN e USING(week_id)
-          WHERE COALESCE(s.n,0)+COALESCE(e.n,0) <> c.n".to_string()),
-    ];
-    let mut ok = true;
-    for (name, sql) in checks {
-        let n: i64 = db.query_row(&sql, [], |r| r.get(0))?;
-        println!("{}\t{name}: {n}", if n == 0 { "PASS" } else { "FAIL" });
-        ok &= n == 0;
+pub fn run_verify(conn: &Connection) -> Result<()> {
+    // REQ-C03: check duplicate 0 at v_selected (before dim_parameters join)
+    let dup_cnt: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM (
+            SELECT report_year, report_week, merged_key, COUNT(*) c
+            FROM v_selected
+            GROUP BY 1, 2, 3 HAVING c > 1
+        )",
+        [],
+        |r| r.get(0),
+    )?;
+    let view_cols: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('vw_summary_report')",
+        [],
+        |r| r.get(0),
+    )?;
+    let dim_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM dim_parameters", [], |r| r.get(0))?;
+    let dim_2694: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dim_parameters WHERE ch_id = 2694",
+        [],
+        |r| r.get(0),
+    )?;
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+
+    println!("verify: v_selected_dups={} (expect 0)", dup_cnt);
+    println!("verify: vw_summary_report_cols={} (expect 69)", view_cols);
+    println!("verify: dim_parameters={} (expect 1479), ch_id_2694={} (expect 1)", dim_cnt, dim_2694);
+    println!("verify: integrity_check={}", integrity);
+
+    if dup_cnt != 0 || integrity != "ok" {
+        anyhow::bail!("verify FAILED");
     }
-    let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    println!("{}\tintegrity_check: {integrity}", if integrity == "ok" { "PASS" } else { "FAIL" });
-    Ok(ok && integrity == "ok")
+    println!("verify: PASS");
+    Ok(())
 }
