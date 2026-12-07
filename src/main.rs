@@ -323,6 +323,7 @@ fn main() -> Result<()> {
                 println!("import --comparison: {} rows inserted", n);
             }
             if let Some(f) = file {
+                drop(conn);
                 let delim = match csv_delimiter.to_ascii_lowercase().as_str() {
                     "auto" => 0u8,
                     "," | "comma" => b',',

@@ -135,7 +135,6 @@ CREATE INDEX IF NOT EXISTS idx_comp_area ON model_comparison(area, process);
 ";
 
 pub const SCHEMA: &str = "
-PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 

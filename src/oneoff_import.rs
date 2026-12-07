@@ -283,9 +283,9 @@ pub fn validate_minimum_mapping(mapping: &[String]) -> Result<()> {
 
 fn period_info(code: &str) -> (&'static str, i64) {
     match code.trim().to_ascii_uppercase().as_str() {
-        "H" => ("1W", 1),
-        "J" => ("2W", 2),
-        "N" => ("1M", 3),
+        "H" => ("7 Days", 1),
+        "J" => ("30 Days", 2),
+        "N" => ("90 Days", 3),
         "E" => ("1M_E", 4),
         "G" => ("1M_G", 5),
         _ => ("OTHER", 9),
@@ -457,9 +457,14 @@ pub fn import_one_off_file_with_defaults(
         let ywk = yr * 100 + wn;
         let (pname, pprio) = period_info(&per);
 
+        let area_key = area.trim().to_ascii_uppercase().replace(['_', ' '], "-");
+        let per_key = per.trim().to_ascii_uppercase();
         let existing: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM ingestion_batches WHERE year_week_key=?1 AND file_area=?2 AND period_code=?3",
-            params![ywk, area, per],
+            "SELECT COUNT(*) FROM fact_spc_raw
+             WHERE report_year=?1 AND report_week=?2
+               AND UPPER(REPLACE(REPLACE(TRIM(file_area),'_','-'),' ','-'))=?3
+               AND UPPER(TRIM(period_code))=?4",
+            params![yr, wk, area_key, per_key],
             |r| r.get(0),
         )?;
 
@@ -474,8 +479,18 @@ pub fn import_one_off_file_with_defaults(
                 }
                 DuplicatePolicy::Replace => {
                     tx.execute(
-                        "DELETE FROM ingestion_batches WHERE year_week_key=?1 AND file_area=?2 AND period_code=?3",
-                        params![ywk, area, per],
+                        "DELETE FROM fact_spc_raw
+                         WHERE report_year=?1 AND report_week=?2
+                           AND UPPER(REPLACE(REPLACE(TRIM(file_area),'_','-'),' ','-'))=?3
+                           AND UPPER(TRIM(period_code))=?4",
+                        params![yr, wk, area_key, per_key],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM ingestion_batches
+                         WHERE report_year=?1 AND report_week=?2
+                           AND UPPER(REPLACE(REPLACE(TRIM(file_area),'_','-'),' ','-'))=?3
+                           AND UPPER(TRIM(period_code))=?4",
+                        params![yr, wk, area_key, per_key],
                     )?;
                 }
             }
