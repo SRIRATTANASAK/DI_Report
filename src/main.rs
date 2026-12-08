@@ -99,6 +99,16 @@ enum Cmd {
         #[arg(long)]
         cat_abc: bool,
     },
+    Trend {
+        #[arg(long, default_value_t = 2026)]
+        year: i64,
+        #[arg(long, default_value = "LW01")]
+        from: String,
+        #[arg(long, default_value = "LW52")]
+        to: String,
+        #[arg(long)]
+        cat_abc: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -284,6 +294,30 @@ fn main() -> Result<()> {
             println!("{}", tbl.headers.join(" | "));
             for r in &tbl.rows {
                 println!("{}", r.join(" | "));
+            }
+            return Ok(());
+        }
+        Cmd::Trend { year, from, to, cat_abc } => {
+            let conn = open_ro_db(&db_path)?;
+            let targets = report::load_targets(&conn);
+            let rows = report::query_trend(&conn, year, &from, &to, cat_abc, &targets)?;
+            println!("=== Trend {} {}..{} ===", year, from, to);
+            println!("LW | Ch | JEDEC% | AIAG% | DI% | d1% | d2% | d3% | %OOC | %Comment");
+            for r in &rows {
+                let ooc_s = r.ooc_pct.map(|v| format!("{:.3}", v)).unwrap_or_else(|| "—".into());
+                let com_s = r.comment_pct.map(|v| format!("{:.3}", v)).unwrap_or_else(|| "—".into());
+                println!(
+                    "{} | {} | {:.2}{} | {:.2}{} | {:.2}{} | {:.2}{} | {:.2}{} | {:.2}{} | {}{} | {}{}",
+                    r.week, r.channels,
+                    r.jedec_pct, if r.ok_jedec { "✔" } else { "✖" },
+                    r.aiag_pct, if r.ok_aiag { "✔" } else { "✖" },
+                    r.di_pct, if r.ok_di { "✔" } else { "✖" },
+                    r.d1_pct, if r.ok_d1 { "✔" } else { "✖" },
+                    r.d2_pct, if r.ok_d2 { "✔" } else { "✖" },
+                    r.d3_pct, if r.ok_d3 { "✔" } else { "✖" },
+                    ooc_s, r.ok_ooc.map(|b| if b { "✔" } else { "✖" }).unwrap_or(""),
+                    com_s, r.ok_comment.map(|b| if b { "✔" } else { "✖" }).unwrap_or(""),
+                );
             }
             return Ok(());
         }
@@ -475,7 +509,7 @@ fn main() -> Result<()> {
                 }
             }
         },
-        Cmd::Status | Cmd::Verify | Cmd::Pivot { .. } => unreachable!(),
+        Cmd::Status | Cmd::Verify | Cmd::Pivot { .. } | Cmd::Trend { .. } => unreachable!(),
         Cmd::Vacuum => {
             conn.execute_batch("VACUUM;")?;
             println!("VACUUM complete");

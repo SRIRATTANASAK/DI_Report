@@ -3,6 +3,173 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
+#[derive(Debug, Clone)]
+pub struct TargetsConfig {
+    pub jedec_pct: f64,
+    pub aiag_pct: f64,
+    pub di_pct: f64,
+    pub d1_pct: f64,
+    pub d2_pct: f64,
+    pub d3_pct: f64,
+    pub ooc_max_pct: f64,
+    pub comment_pct: f64,
+}
+
+impl Default for TargetsConfig {
+    fn default() -> Self {
+        Self {
+            jedec_pct: 90.0,
+            aiag_pct: 90.0,
+            di_pct: 90.0,
+            d1_pct: 90.0,
+            d2_pct: 90.0,
+            d3_pct: 90.0,
+            ooc_max_pct: 1.0,
+            comment_pct: 90.0,
+        }
+    }
+}
+
+pub fn load_targets(conn: &Connection) -> TargetsConfig {
+    let mut t = TargetsConfig::default();
+    let get = |k: &str, def: f64| -> f64 {
+        conn.query_row("SELECT value FROM settings WHERE key=?1", [k], |r| r.get::<_, String>(0))
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(def)
+    };
+    t.jedec_pct = get("target_jedec_pct", t.jedec_pct);
+    t.aiag_pct = get("target_aiag_pct", t.aiag_pct);
+    t.di_pct = get("target_di_pct", t.di_pct);
+    t.d1_pct = get("target_d1_pct", t.d1_pct);
+    t.d2_pct = get("target_d2_pct", t.d2_pct);
+    t.d3_pct = get("target_d3_pct", t.d3_pct);
+    t.ooc_max_pct = get("target_ooc_max_pct", t.ooc_max_pct);
+    t.comment_pct = get("target_comment_pct", t.comment_pct);
+    t
+}
+
+pub fn save_targets(conn: &Connection, t: &TargetsConfig) -> Result<()> {
+    for (k, v) in [
+        ("target_jedec_pct", t.jedec_pct),
+        ("target_aiag_pct", t.aiag_pct),
+        ("target_di_pct", t.di_pct),
+        ("target_d1_pct", t.d1_pct),
+        ("target_d2_pct", t.d2_pct),
+        ("target_d3_pct", t.d3_pct),
+        ("target_ooc_max_pct", t.ooc_max_pct),
+        ("target_comment_pct", t.comment_pct),
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            params![k, format!("{}", v)],
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct TrendRow {
+    #[allow(dead_code)]
+    pub year: i64,
+    pub week: String,
+    pub channels: i64,
+    pub jedec_pct: f64,
+    pub aiag_pct: f64,
+    pub di_pct: f64,
+    pub d1_pct: f64,
+    pub d2_pct: f64,
+    pub d3_pct: f64,
+    pub ooc_pct: Option<f64>,
+    pub comment_pct: Option<f64>,
+    pub ok_jedec: bool,
+    pub ok_aiag: bool,
+    pub ok_di: bool,
+    pub ok_d1: bool,
+    pub ok_d2: bool,
+    pub ok_d3: bool,
+    pub ok_ooc: Option<bool>,
+    pub ok_comment: Option<bool>,
+}
+
+pub fn query_trend(
+    conn: &Connection,
+    year: i64,
+    from_week: &str,
+    to_week: &str,
+    cat_abc_only: bool,
+    t: &TargetsConfig,
+) -> Result<Vec<TrendRow>> {
+    let filt = csharp_cat_filter(cat_abc_only);
+    let sql = format!(
+        "WITH s AS (
+            SELECT Report_Year y, Report_Week w, COUNT(*) channels,
+                SUM(CASE WHEN [Cpk(JEDEC)_Status] IN ('1.5 < Cpk < 2','Cpk > 2.0') THEN 1 ELSE 0 END) j,
+                SUM(CASE WHEN [Cpk(AIAG) Status] IN ('1.67 < Cpk <2.0','Cpk > 2') THEN 1 ELSE 0 END) a,
+                SUM(CASE WHEN [DI status]='Pass' THEN 1 ELSE 0 END) di,
+                SUM(CASE WHEN [d1 Status]='Pass' THEN 1 ELSE 0 END) d1,
+                SUM(CASE WHEN [d2 Status]='Pass' THEN 1 ELSE 0 END) d2,
+                SUM(CASE WHEN [d3 Status]='Pass' THEN 1 ELSE 0 END) d3
+            FROM vw_summary_report
+            WHERE Report_Year=?1 AND Report_Week BETWEEN ?2 AND ?3{filt}
+            GROUP BY 1,2
+        ),
+        o AS (
+            SELECT Report_Year y, Report_Week w,
+                SUM(COALESCE([Number of Sample Total],0)) smp,
+                SUM(COALESCE([#Out of Control],0)) ooc,
+                SUM(COALESCE([#Out of Specification],0)) oos,
+                SUM(COALESCE([#No Comment Violation],0)) nc
+            FROM vw_ooc_7days
+            WHERE Report_Year=?1 AND Report_Week BETWEEN ?2 AND ?3{filt}
+            GROUP BY 1,2
+        )
+        SELECT s.y, s.w, s.channels,
+            100.0*s.j/s.channels, 100.0*s.a/s.channels, 100.0*s.di/s.channels,
+            100.0*s.d1/s.channels, 100.0*s.d2/s.channels, 100.0*s.d3/s.channels,
+            CASE WHEN COALESCE(o.smp,0)>0 THEN 100.0*(o.ooc+o.oos)/o.smp ELSE NULL END,
+            CASE WHEN COALESCE(o.smp,0)>0 THEN 100.0*(1.0 - 1.0*o.nc/o.smp) ELSE NULL END
+        FROM s LEFT JOIN o USING(y,w)
+        ORDER BY s.y, s.w",
+        filt = filt
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![year, from_week, to_week], |r| {
+            let pj: f64 = r.get(3)?;
+            let pa: f64 = r.get(4)?;
+            let pdi: f64 = r.get(5)?;
+            let p1: f64 = r.get(6)?;
+            let p2: f64 = r.get(7)?;
+            let p3: f64 = r.get(8)?;
+            let pooc: Option<f64> = r.get(9)?;
+            let pcom: Option<f64> = r.get(10)?;
+            Ok(TrendRow {
+                year: r.get(0)?,
+                week: r.get(1)?,
+                channels: r.get(2)?,
+                jedec_pct: pj,
+                aiag_pct: pa,
+                di_pct: pdi,
+                d1_pct: p1,
+                d2_pct: p2,
+                d3_pct: p3,
+                ooc_pct: pooc,
+                comment_pct: pcom,
+                ok_jedec: pj >= t.jedec_pct,
+                ok_aiag: pa >= t.aiag_pct,
+                ok_di: pdi >= t.di_pct,
+                ok_d1: p1 >= t.d1_pct,
+                ok_d2: p2 >= t.d2_pct,
+                ok_d3: p3 >= t.d3_pct,
+                ok_ooc: pooc.map(|v| v <= t.ooc_max_pct),
+                ok_comment: pcom.map(|v| v >= t.comment_pct),
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct KpiSummary {
     pub active_channels: i64,
@@ -12,6 +179,12 @@ pub struct KpiSummary {
     pub cpk_aiag_gt2_pct: f64,
     pub di_pass_pct: f64,
     pub di_pass_cnt: i64,
+    #[allow(dead_code)]
+    pub d1_pass_pct: f64,
+    #[allow(dead_code)]
+    pub d2_pass_pct: f64,
+    #[allow(dead_code)]
+    pub d3_pass_pct: f64,
     pub ooc_7d_pct: f64,
     pub comment_pct: f64,
 }
@@ -213,6 +386,9 @@ pub fn query_kpis(conn: &Connection, year: i64, week: &str, cat_abc_only: bool) 
     let jedec = query_area_pivot(conn, year, week, "jedec", cat_abc_only)?;
     let aiag = query_area_pivot(conn, year, week, "aiag", cat_abc_only)?;
     let di = query_area_pivot(conn, year, week, "di", cat_abc_only)?;
+    let d1 = query_area_pivot(conn, year, week, "d1", cat_abc_only)?;
+    let d2 = query_area_pivot(conn, year, week, "d2", cat_abc_only)?;
+    let d3 = query_area_pivot(conn, year, week, "d3", cat_abc_only)?;
     let ooc = query_area_pivot(conn, year, week, "ooc", cat_abc_only)?;
 
     let parse_pct = |s: Option<&String>| -> f64 {
@@ -225,6 +401,9 @@ pub fn query_kpis(conn: &Connection, year: i64, week: &str, cat_abc_only: bool) 
     let j_gt = jedec.rows.last();
     let a_gt = aiag.rows.last();
     let d_gt = di.rows.last();
+    let d1_gt = d1.rows.last();
+    let d2_gt = d2.rows.last();
+    let d3_gt = d3.rows.last();
     let o_gt = ooc.rows.last();
 
     Ok(KpiSummary {
@@ -235,6 +414,9 @@ pub fn query_kpis(conn: &Connection, year: i64, week: &str, cat_abc_only: bool) 
         cpk_aiag_gt2_pct: parse_pct(a_gt.and_then(|r| r.get(7))),
         di_pass_pct: parse_pct(d_gt.and_then(|r| r.get(5))),
         di_pass_cnt: parse_i(d_gt.and_then(|r| r.get(3))),
+        d1_pass_pct: parse_pct(d1_gt.and_then(|r| r.get(5))),
+        d2_pass_pct: parse_pct(d2_gt.and_then(|r| r.get(5))),
+        d3_pass_pct: parse_pct(d3_gt.and_then(|r| r.get(5))),
         ooc_7d_pct: parse_pct(o_gt.and_then(|r| r.get(6))),
         comment_pct: parse_pct(o_gt.and_then(|r| r.get(8))),
     })

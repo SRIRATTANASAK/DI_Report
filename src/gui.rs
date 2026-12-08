@@ -17,8 +17,8 @@ use crate::oneoff_import::{
     FileEncoding, ParsedFile, TARGET_FIELDS,
 };
 use crate::report::{
-    query_area_pivot, query_db_badges, query_kpis, query_years_weeks, verify_summary_text,
-    KpiSummary, PivotTable,
+    load_targets, query_area_pivot, query_db_badges, query_kpis, query_trend, query_years_weeks,
+    save_targets, verify_summary_text, KpiSummary, PivotTable, TargetsConfig, TrendRow,
 };
 
 #[derive(PartialEq, Clone, Copy)]
@@ -29,6 +29,31 @@ enum Tab {
     ComparisonAndFormula,
     IngestData,
     DataEditor,
+    Trend,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum AppTheme {
+    Sky,
+    Mint,
+    WarmCream,
+}
+
+impl AppTheme {
+    fn bg(&self) -> egui::Color32 {
+        match self {
+            AppTheme::Sky => egui::Color32::from_rgb(0xEA, 0xF4, 0xFF),
+            AppTheme::Mint => egui::Color32::from_rgb(0xE8, 0xF8, 0xF0),
+            AppTheme::WarmCream => egui::Color32::from_rgb(0xFF, 0xF6, 0xE5),
+        }
+    }
+    fn strip(&self) -> egui::Color32 {
+        match self {
+            AppTheme::Sky => egui::Color32::from_rgb(0xD6, 0xE8, 0xFF),
+            AppTheme::Mint => egui::Color32::from_rgb(0xD3, 0xF0, 0xE0),
+            AppTheme::WarmCream => egui::Color32::from_rgb(0xFF, 0xE8, 0xBF),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -89,6 +114,16 @@ pub struct CpkApp {
     oneoff_dup_policy: DuplicatePolicy,
     oneoff_bad_rows: Vec<BadRow>,
     verify_result_text: String,
+    // P7: UI v3
+    theme: AppTheme,
+    targets: TargetsConfig,
+    show_targets_win: bool,
+    show_howto_win: bool,
+    kpi_error: Option<String>,
+    jump_to_pivot: Option<usize>,
+    trend_from: String,
+    trend_to: String,
+    trend_rows: Vec<TrendRow>,
 }
 
 impl CpkApp {
@@ -102,11 +137,15 @@ impl CpkApp {
             "noto_thai_bold".to_owned(),
             egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansThai-SemiBold.ttf")),
         );
+        fonts.font_data.insert(
+            "noto_latin_bold".to_owned(),
+            egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSans-SemiBold.ttf")),
+        );
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "noto_thai".to_owned());
         fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "noto_thai".to_owned());
         fonts.families.insert(
             egui::FontFamily::Name("noto_bold".into()),
-            vec!["noto_thai_bold".to_owned(), "noto_thai".to_owned()],
+            vec!["noto_latin_bold".to_owned(), "noto_thai_bold".to_owned(), "noto_thai".to_owned()],
         );
         cc.egui_ctx.set_fonts(fonts);
         cc.egui_ctx.set_visuals(egui::Visuals::light());
@@ -156,6 +195,15 @@ impl CpkApp {
             oneoff_dup_policy: DuplicatePolicy::Skip,
             oneoff_bad_rows: vec![],
             verify_result_text: String::new(),
+            theme: AppTheme::Sky,
+            targets: TargetsConfig::default(),
+            show_targets_win: false,
+            show_howto_win: false,
+            kpi_error: None,
+            jump_to_pivot: None,
+            trend_from: "LW01".to_string(),
+            trend_to: "LW52".to_string(),
+            trend_rows: vec![],
         };
         app.check_writable();
         app.refresh_all();
@@ -246,7 +294,25 @@ impl CpkApp {
             self.years_weeks = yw;
         }
         self.badges = query_db_badges(&conn).unwrap_or((0, 0, 0));
-        self.kpi = query_kpis(&conn, self.selected_year, &self.selected_week, self.cat_abc_only).unwrap_or_default();
+        self.targets = load_targets(&conn);
+        match query_kpis(&conn, self.selected_year, &self.selected_week, self.cat_abc_only) {
+            Ok(k) => {
+                self.kpi = k;
+                self.kpi_error = None;
+            }
+            Err(e) => {
+                self.kpi_error = Some(format!("KPI Error: {}", e));
+            }
+        }
+        self.trend_rows = query_trend(
+            &conn,
+            self.selected_year,
+            &self.trend_from,
+            &self.trend_to,
+            self.cat_abc_only,
+            &self.targets,
+        )
+        .unwrap_or_default();
 
         self.pivots = ["jedec", "aiag", "di", "d1", "d2", "d3", "ooc"]
             .iter()
@@ -361,6 +427,201 @@ fn export_xlsx_table(path: &PathBuf, table: &TableData) -> Result<()> {
 
 impl eframe::App for CpkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut vis = egui::Visuals::light();
+        vis.panel_fill = self.theme.bg();
+        ctx.set_visuals(vis);
+
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Connect DB (.db)...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("SQLite DB", &["db", "sqlite"]).pick_file() {
+                            self.db_input_str = p.to_string_lossy().to_string();
+                            self.switch_db(p);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Use Default DB (data/cpk.db)").clicked() {
+                        let def = PathBuf::from("data/cpk.db");
+                        self.db_input_str = def.to_string_lossy().to_string();
+                        self.switch_db(def);
+                        ui.close_menu();
+                    }
+                    if ui.button("Export All Views (CSV)...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            let db_p = self.db_path.clone();
+                            let log = self.bg_log.clone();
+                            std::thread::spawn(move || {
+                                let res = (|| -> Result<String> {
+                                    let conn = crate::open_ro_db(&db_p)?;
+                                    for (view_name, file_name) in [
+                                        ("v_export_summary", "v_export_summary.csv"),
+                                        ("v_export_kpi_weekly", "v_export_kpi_weekly.csv"),
+                                        ("v_export_comparison", "v_export_comparison.csv"),
+                                    ] {
+                                        let mut stmt = conn.prepare(&format!("SELECT * FROM {}", view_name))?;
+                                        let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+                                        let n = cols.len();
+                                        let mut rows_out = Vec::new();
+                                        let mut qrows = stmt.query([])?;
+                                        while let Some(r) = qrows.next()? {
+                                            let mut row = Vec::with_capacity(n);
+                                            for i in 0..n {
+                                                let v = match r.get_ref(i)? {
+                                                    rusqlite::types::ValueRef::Null => String::new(),
+                                                    rusqlite::types::ValueRef::Integer(x) => x.to_string(),
+                                                    rusqlite::types::ValueRef::Real(x) => format!("{}", x),
+                                                    rusqlite::types::ValueRef::Text(x) => String::from_utf8_lossy(x).into_owned(),
+                                                    rusqlite::types::ValueRef::Blob(_) => "[blob]".to_string(),
+                                                };
+                                                row.push(v);
+                                            }
+                                            rows_out.push(row);
+                                        }
+                                        let tbl = TableData { headers: cols, rows: rows_out };
+                                        export_csv_bom(&dir.join(file_name), &tbl)?;
+                                    }
+                                    Ok(format!("ส่งออก CSV ทั้ง 3 view สำเร็จที่ {}", dir.display()))
+                                })();
+                                *log.lock().unwrap() = match res {
+                                    Ok(m) => m,
+                                    Err(e) => format!("ส่งออก CSV ผิดพลาด: {}", e),
+                                };
+                            });
+                        }
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Exit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button("Data", |ui| {
+                    if ui.add_enabled(!self.read_only, egui::Button::new("Import File (Excel / CSV / TXT)")).clicked() {
+                        self.active_tab = Tab::IngestData;
+                        ui.close_menu();
+                    }
+                    if ui.button("Verify DB").clicked() {
+                        if let Ok(conn) = self.open_conn() {
+                            match verify_summary_text(&conn) {
+                                Ok((_, txt)) => self.verify_result_text = txt,
+                                Err(e) => self.verify_result_text = format!("Verify Error: {}", e),
+                            }
+                            self.active_tab = Tab::IngestData;
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_all();
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    ui.label("Theme:");
+                    if ui.selectable_label(self.theme == AppTheme::Sky, "Sky (ฟ้าอ่อน)").clicked() {
+                        self.theme = AppTheme::Sky;
+                        ui.close_menu();
+                    }
+                    if ui.selectable_label(self.theme == AppTheme::Mint, "Mint (เขียวมิ้นต์)").clicked() {
+                        self.theme = AppTheme::Mint;
+                        ui.close_menu();
+                    }
+                    if ui.selectable_label(self.theme == AppTheme::WarmCream, "Warm Cream (ครีมอุ่น)").clicked() {
+                        self.theme = AppTheme::WarmCream;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Reset Zoom (100%)").clicked() {
+                        ctx.set_zoom_factor(1.0);
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Tools", |ui| {
+                    if ui.button("Targets (กำหนดเป้าหมาย)...").clicked() {
+                        self.show_targets_win = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Formula Registry (คลังสูตร)").clicked() {
+                        self.active_tab = Tab::ComparisonAndFormula;
+                        ui.close_menu();
+                    }
+                    if ui.button("Open DB Folder").clicked() {
+                        if let Some(dir) = self.db_path.parent() {
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                        }
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("Connection Guide (HOWTO)").clicked() {
+                        self.show_howto_win = true;
+                        ui.close_menu();
+                    }
+                });
+            });
+        });
+
+        if self.show_targets_win {
+            let mut open = self.show_targets_win;
+            egui::Window::new("กำหนดเป้าหมาย (Targets)").open(&mut open).show(ctx, |ui| {
+                ui.label("เกณฑ์ Cpk คงที่: JEDEC >= 1.50 | AIAG >= 1.67 (ตามช่วงตาราง)");
+                ui.separator();
+                egui::Grid::new("targets_grid").show(ui, |ui| {
+                    ui.label("% Cpk(JEDEC) > 1.5 (>=):");
+                    ui.add(egui::DragValue::new(&mut self.targets.jedec_pct).range(0.0..=100.0).speed(0.5).suffix("%"));
+                    ui.end_row();
+                    ui.label("% Cpk(AIAG) > 1.67 (>=):");
+                    ui.add(egui::DragValue::new(&mut self.targets.aiag_pct).range(0.0..=100.0).speed(0.5).suffix("%"));
+                    ui.end_row();
+                    ui.label("% Pass DI (>=):");
+                    ui.add(egui::DragValue::new(&mut self.targets.di_pct).range(0.0..=100.0).speed(0.5).suffix("%"));
+                    ui.end_row();
+                    ui.label("% Pass d1 (>=):");
+                    ui.add(egui::DragValue::new(&mut self.targets.d1_pct).range(0.0..=100.0).speed(0.5).suffix("%"));
+                    ui.end_row();
+                    ui.label("% Pass d2 (>=):");
+                    ui.add(egui::DragValue::new(&mut self.targets.d2_pct).range(0.0..=100.0).speed(0.5).suffix("%"));
+                    ui.end_row();
+                    ui.label("% Pass d3 (>=):");
+                    ui.add(egui::DragValue::new(&mut self.targets.d3_pct).range(0.0..=100.0).speed(0.5).suffix("%"));
+                    ui.end_row();
+                    ui.label("7-Days %OOC (<=):");
+                    ui.add(egui::DragValue::new(&mut self.targets.ooc_max_pct).range(0.0..=100.0).speed(0.1).suffix("%"));
+                    ui.end_row();
+                    ui.label("7-Days %Comment (>=):");
+                    ui.add(egui::DragValue::new(&mut self.targets.comment_pct).range(0.0..=100.0).speed(0.5).suffix("%"));
+                    ui.end_row();
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.read_only, egui::Button::new("บันทึกเป้าหมาย")).clicked() {
+                        if let Ok(conn) = Connection::open(&self.db_path) {
+                            match save_targets(&conn, &self.targets) {
+                                Ok(_) => {
+                                    self.status_msg = "บันทึกเป้าหมายลงฐานข้อมูลสำเร็จ".to_string();
+                                    self.refresh_all();
+                                }
+                                Err(e) => self.status_msg = format!("บันทึกเป้าหมายไม่สำเร็จ: {}", e),
+                            }
+                        }
+                    }
+                    if ui.button("คืนค่าเริ่มต้น").clicked() {
+                        self.targets = TargetsConfig::default();
+                    }
+                });
+            });
+            self.show_targets_win = open;
+        }
+
+        if self.show_howto_win {
+            let mut open = self.show_howto_win;
+            egui::Window::new("คู่มือเชื่อมต่อข้อมูล (HOWTO)").open(&mut open).default_width(560.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    ui.label(include_str!("../HOWTO_connect.md"));
+                });
+            });
+            self.show_howto_win = open;
+        }
         let navy = egui::Color32::from_rgb(15, 32, 67);
         let header_frame = egui::Frame::none().fill(navy).inner_margin(egui::Margin::symmetric(10.0, 6.0));
         egui::TopBottomPanel::top("header").frame(header_frame).show(ctx, |ui| {
@@ -473,7 +734,8 @@ impl eframe::App for CpkApp {
                 ui.selectable_value(&mut self.active_tab, Tab::Ooc7Days, "3. OOC_7days");
                 ui.selectable_value(&mut self.active_tab, Tab::ComparisonAndFormula, "4. เปรียบเทียบโมเดล & คลังสูตร");
                 ui.selectable_value(&mut self.active_tab, Tab::IngestData, "5. นำเข้า Raw Data");
-                ui.selectable_value(&mut self.active_tab, Tab::DataEditor, "6. SPC Data Editor (อ่านอย่างเดียว)");
+                ui.selectable_value(&mut self.active_tab, Tab::DataEditor, "✎ 6. SPC Data Editor (อ่านอย่างเดียว)");
+                ui.selectable_value(&mut self.active_tab, Tab::Trend, "↗ 7. Trend (แนวโน้มรายสัปดาห์)");
             });
             ui.colored_label(
                 egui::Color32::DARK_GRAY,
@@ -495,58 +757,290 @@ impl eframe::App for CpkApp {
                 ui.colored_label(egui::Color32::DARK_RED, "โหมดอ่านอย่างเดียวในรอบนี้ (REQ-G07)");
                 self.ui_table_tab(ui, true);
             }
+            Tab::Trend => self.ui_trend(ui),
         });
     }
 }
 
 impl CpkApp {
-    fn ui_exec_summary(&self, ui: &mut egui::Ui) {
+    fn ui_exec_summary(&mut self, ui: &mut egui::Ui) {
         let bold_fam = egui::FontFamily::Name("noto_bold".into());
+        let pass_col = egui::Color32::from_rgb(0x0B, 0x6B, 0x2F);
+        let fail_col = egui::Color32::from_rgb(0xB0, 0x00, 0x20);
+        let border = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xC9, 0xD3, 0xE0));
+        let strip_col = self.theme.strip();
+
         ui.horizontal(|ui| {
-            let cards = [
-                ("Active Channels (Total)", format!("{}", self.kpi.active_channels)),
-                ("Overall % Cpk(JEDEC) > 1.5 (Target >= 90%)", format!("{:.1}% (>2.0: {:.1}%)", self.kpi.cpk_jedec_pass_pct, self.kpi.cpk_jedec_gt2_pct)),
-                ("Overall % Cpk(AIAG) > 1.67 (Target >= 90%)", format!("{:.1}% (>2.0: {:.1}%)", self.kpi.cpk_aiag_pass_pct, self.kpi.cpk_aiag_gt2_pct)),
-                ("Overall % Pass DI >= 0.7 (Target >= 90%)", format!("{:.1}% (Pass {}/{})", self.kpi.di_pass_pct, self.kpi.di_pass_cnt, self.kpi.active_channels)),
-                ("7-Days %OOC / %Comment", format!("{:.2}% / {:.2}%", self.kpi.ooc_7d_pct, self.kpi.comment_pct)),
-            ];
-            for (title, val) in cards {
-                ui.group(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(title).family(bold_fam.clone()).size(11.5));
-                        ui.label(egui::RichText::new(val).family(bold_fam.clone()).size(16.0).color(egui::Color32::from_rgb(15, 32, 67)));
-                    });
-                });
+            ui.label(egui::RichText::new("✔ ผ่านเป้าหมาย").color(pass_col).family(bold_fam.clone()));
+            ui.label(" | ");
+            ui.label(egui::RichText::new("✖ ไม่ผ่าน").color(fail_col).family(bold_fam.clone()));
+            ui.label(" | ");
+            ui.colored_label(egui::Color32::GRAY, "— ไม่มีข้อมูล (สีตามสถานะในฐาน)");
+            ui.separator();
+            ui.label("ไปที่ตาราง:");
+            for i in 1..=7 {
+                if ui.small_button(format!("{}", i)).clicked() {
+                    self.jump_to_pivot = Some(i - 1);
+                }
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (idx, tbl) in self.pivots.iter().enumerate() {
-                ui.label(egui::RichText::new(&tbl.title).family(bold_fam.clone()).size(14.0).color(egui::Color32::from_rgb(15, 32, 67)));
-                ui.push_id(format!("pivot_tbl_{}", idx), |ui| {
-                    egui::Grid::new(format!("pivot_grid_{}", idx)).striped(true).show(ui, |ui| {
-                        for h in &tbl.headers {
-                            egui::Frame::none().fill(egui::Color32::from_rgb(225, 230, 238)).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| {
-                                ui.label(egui::RichText::new(h).family(bold_fam.clone()));
-                            });
-                        }
-                        ui.end_row();
-                        for r in &tbl.rows {
-                            let is_tot = r.first().map(|s| s.ends_with("Total")).unwrap_or(false);
-                            for cell in r {
-                                if is_tot {
-                                    ui.label(egui::RichText::new(cell).family(bold_fam.clone()));
-                                } else {
-                                    ui.label(cell);
-                                }
-                            }
-                            ui.end_row();
+
+        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                if let Some(err) = &self.kpi_error {
+                    ui.colored_label(fail_col, format!("— {}", err));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        let kpi_cards: Vec<(&str, String, Option<bool>)> = vec![
+                            ("Active Channels (Total)", format!("{}", self.kpi.active_channels), None),
+                            ("Overall % Cpk(JEDEC) > 1.5 (Target >= 90%)", format!("{:.1}% (>2.0: {:.1}%)", self.kpi.cpk_jedec_pass_pct, self.kpi.cpk_jedec_gt2_pct), Some(self.kpi.cpk_jedec_pass_pct >= self.targets.jedec_pct)),
+                            ("Overall % Cpk(AIAG) > 1.67 (Target >= 90%)", format!("{:.1}% (>2.0: {:.1}%)", self.kpi.cpk_aiag_pass_pct, self.kpi.cpk_aiag_gt2_pct), Some(self.kpi.cpk_aiag_pass_pct >= self.targets.aiag_pct)),
+                            ("Overall % Pass DI >= 0.7 (Target >= 90%)", format!("{:.1}% (Pass {}/{})", self.kpi.di_pass_pct, self.kpi.di_pass_cnt, self.kpi.active_channels), Some(self.kpi.di_pass_pct >= self.targets.di_pct)),
+                            ("7-Days %OOC (Target <= 1%)", format!("{:.2}%", self.kpi.ooc_7d_pct), Some(self.kpi.ooc_7d_pct <= self.targets.ooc_max_pct)),
+                            ("7-Days %Comment (Target >= 90%)", format!("{:.2}%", self.kpi.comment_pct), Some(self.kpi.comment_pct >= self.targets.comment_pct)),
+                        ];
+                        for (title, val, ok_opt) in kpi_cards {
+                            egui::Frame::none()
+                                .fill(egui::Color32::WHITE)
+                                .stroke(border)
+                                .rounding(4.0)
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        egui::Frame::none().fill(strip_col).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
+                                            ui.label(egui::RichText::new(title).family(bold_fam.clone()).size(11.0).color(egui::Color32::from_rgb(15, 32, 67)));
+                                        });
+                                        egui::Frame::none().inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
+                                            let (disp, col) = match ok_opt {
+                                                Some(true) => (format!("✔ {}", val), pass_col),
+                                                Some(false) => (format!("✖ ไม่ผ่าน {}", val), fail_col),
+                                                None => (val, egui::Color32::from_rgb(15, 32, 67)),
+                                            };
+                                            ui.label(egui::RichText::new(disp).family(bold_fam.clone()).size(15.0).color(col));
+                                        });
+                                    });
+                                });
                         }
                     });
-                });
+                }
                 ui.add_space(8.0);
+
+                for (idx, tbl) in self.pivots.iter().enumerate() {
+                    let box_resp = egui::Frame::none()
+                        .fill(egui::Color32::WHITE)
+                        .stroke(border)
+                        .rounding(4.0)
+                        .show(ui, |ui| {
+                            egui::Frame::none().fill(strip_col).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
+                                ui.label(egui::RichText::new(&tbl.title).family(bold_fam.clone()).size(13.5).color(egui::Color32::from_rgb(15, 32, 67)));
+                            });
+                            ui.push_id(format!("pivot_tbl_{}", idx), |ui| {
+                                egui::Grid::new(format!("pivot_grid_{}", idx)).striped(true).show(ui, |ui| {
+                                    for h in &tbl.headers {
+                                        egui::Frame::none().fill(egui::Color32::from_rgb(225, 230, 238)).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| {
+                                            ui.label(egui::RichText::new(h).family(bold_fam.clone()));
+                                        });
+                                    }
+                                    ui.end_row();
+                                    for r in &tbl.rows {
+                                        let is_tot = r.first().map(|s| s.ends_with("Total")).unwrap_or(false);
+                                        for (c_idx, cell) in r.iter().enumerate() {
+                                            let hdr = tbl.headers.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                                            let mut text = cell.clone();
+                                            let mut col_override = None;
+                                            if is_tot && hdr.starts_with('%') && hdr != "% Cpk > 2.0" && hdr != "% OOS" {
+                                                if let Ok(v) = cell.trim_end_matches('%').parse::<f64>() {
+                                                    let ok = match (idx, hdr) {
+                                                        (0, _) => v >= self.targets.jedec_pct,
+                                                        (1, _) => v >= self.targets.aiag_pct,
+                                                        (2, _) => v >= self.targets.di_pct,
+                                                        (3, _) => v >= self.targets.d1_pct,
+                                                        (4, _) => v >= self.targets.d2_pct,
+                                                        (5, _) => v >= self.targets.d3_pct,
+                                                        (6, "% OOC") => v <= self.targets.ooc_max_pct,
+                                                        (6, "% Comment") => v >= self.targets.comment_pct,
+                                                        _ => true,
+                                                    };
+                                                    if ok {
+                                                        text = format!("✔ {}", cell);
+                                                        col_override = Some(pass_col);
+                                                    } else {
+                                                        text = format!("✖ ไม่ผ่าน {}", cell);
+                                                        col_override = Some(fail_col);
+                                                    }
+                                                }
+                                            }
+                                            let mut rt = egui::RichText::new(text);
+                                            if is_tot {
+                                                rt = rt.family(bold_fam.clone());
+                                            }
+                                            if let Some(c) = col_override {
+                                                rt = rt.color(c);
+                                            }
+                                            ui.label(rt);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                        });
+                    if self.jump_to_pivot == Some(idx) {
+                        box_resp.response.scroll_to_me(Some(egui::Align::TOP));
+                        self.jump_to_pivot = None;
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+    }
+
+    fn ui_trend(&mut self, ui: &mut egui::Ui) {
+        let bold_fam = egui::FontFamily::Name("noto_bold".into());
+        let pass_col = egui::Color32::from_rgb(0x0B, 0x6B, 0x2F);
+        let fail_col = egui::Color32::from_rgb(0xB0, 0x00, 0x20);
+        let weeks: Vec<String> = self
+            .years_weeks
+            .iter()
+            .filter(|(y, _)| *y == self.selected_year)
+            .map(|(_, w)| w.clone())
+            .collect();
+
+        ui.horizontal(|ui| {
+            ui.label("จากสัปดาห์:");
+            egui::ComboBox::from_id_salt("tr_from")
+                .selected_text(&self.trend_from)
+                .show_ui(ui, |ui| {
+                    for w in &weeks {
+                        if ui.selectable_value(&mut self.trend_from, w.clone(), w).clicked() {
+                            self.refresh_all();
+                        }
+                    }
+                });
+            ui.label("ถึงสัปดาห์:");
+            egui::ComboBox::from_id_salt("tr_to")
+                .selected_text(&self.trend_to)
+                .show_ui(ui, |ui| {
+                    for w in &weeks {
+                        if ui.selectable_value(&mut self.trend_to, w.clone(), w).clicked() {
+                            self.refresh_all();
+                        }
+                    }
+                });
+            if ui.button("Export CSV").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_file_name("trend.csv").save_file() {
+                    let tbl = self.trend_table_data();
+                    self.status_msg = match export_csv_bom(&p, &tbl) {
+                        Ok(_) => format!("ส่งออก Trend CSV สำเร็จ: {}", p.display()),
+                        Err(e) => format!("ส่งออกไม่สำเร็จ: {}", e),
+                    };
+                }
+            }
+            if ui.button("Export Excel (.xlsx)").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_file_name("trend.xlsx").save_file() {
+                    let tbl = self.trend_table_data();
+                    self.status_msg = match export_xlsx_table(&p, &tbl) {
+                        Ok(_) => format!("ส่งออก Trend Excel สำเร็จ: {}", p.display()),
+                        Err(e) => format!("ส่งออกไม่สำเร็จ: {}", e),
+                    };
+                }
             }
         });
+        ui.separator();
+
+        let wk_num = |w: &str| -> f64 {
+            w.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<f64>().unwrap_or(0.0)
+        };
+        let pts = |f: fn(&TrendRow) -> f64| -> egui_plot::PlotPoints {
+            self.trend_rows.iter().map(|r| [wk_num(&r.week), f(r)]).collect()
+        };
+
+        ui.columns(2, |cols| {
+            cols[0].label(egui::RichText::new("แนวโน้ม % ผ่าน (JEDEC / AIAG / DI / d1 / d2 / d3)").family(bold_fam.clone()));
+            egui_plot::Plot::new("trend_pass_plot")
+                .height(220.0)
+                .legend(egui_plot::Legend::default())
+                .show(&mut cols[0], |plot_ui| {
+                    plot_ui.line(egui_plot::Line::new(pts(|r| r.jedec_pct)).name("JEDEC%"));
+                    plot_ui.line(egui_plot::Line::new(pts(|r| r.aiag_pct)).name("AIAG%"));
+                    plot_ui.line(egui_plot::Line::new(pts(|r| r.di_pct)).name("DI%"));
+                    plot_ui.line(egui_plot::Line::new(pts(|r| r.d2_pct)).name("d2%"));
+                    plot_ui.line(egui_plot::Line::new(pts(|r| r.d3_pct)).name("d3%"));
+                    plot_ui.hline(egui_plot::HLine::new(self.targets.jedec_pct).name("Target").style(egui_plot::LineStyle::Dashed { length: 6.0 }));
+                });
+
+            cols[1].label(egui::RichText::new("แนวโน้ม 7-Days %OOC (เป้า <= 1%)").family(bold_fam.clone()));
+            egui_plot::Plot::new("trend_ooc_plot")
+                .height(220.0)
+                .legend(egui_plot::Legend::default())
+                .show(&mut cols[1], |plot_ui| {
+                    let ooc_pts: egui_plot::PlotPoints = self
+                        .trend_rows
+                        .iter()
+                        .filter_map(|r| r.ooc_pct.map(|v| [wk_num(&r.week), v]))
+                        .collect();
+                    plot_ui.line(egui_plot::Line::new(ooc_pts).name("%OOC"));
+                    plot_ui.hline(egui_plot::HLine::new(self.targets.ooc_max_pct).name("Target %OOC").style(egui_plot::LineStyle::Dashed { length: 6.0 }));
+                });
+        });
+
+        ui.separator();
+        egui::ScrollArea::both().show(ui, |ui| {
+            egui::Grid::new("trend_table_grid").striped(true).show(ui, |ui| {
+                for h in ["LW", "Ch", "JEDEC%", "AIAG%", "DI%", "d1%", "d2%", "d3%", "%OOC", "%Comment"] {
+                    ui.label(egui::RichText::new(h).family(bold_fam.clone()));
+                }
+                ui.end_row();
+                for r in &self.trend_rows {
+                    ui.label(&r.week);
+                    ui.label(r.channels.to_string());
+                    for (v, ok) in [
+                        (Some(r.jedec_pct), Some(r.ok_jedec)),
+                        (Some(r.aiag_pct), Some(r.ok_aiag)),
+                        (Some(r.di_pct), Some(r.ok_di)),
+                        (Some(r.d1_pct), Some(r.ok_d1)),
+                        (Some(r.d2_pct), Some(r.ok_d2)),
+                        (Some(r.d3_pct), Some(r.ok_d3)),
+                        (r.ooc_pct, r.ok_ooc),
+                        (r.comment_pct, r.ok_comment),
+                    ] {
+                        match (v, ok) {
+                            (Some(val), Some(true)) => ui.colored_label(pass_col, format!("✔ {:.2}", val)),
+                            (Some(val), Some(false)) => ui.colored_label(fail_col, format!("✖ ไม่ผ่าน {:.2}", val)),
+                            _ => ui.colored_label(egui::Color32::GRAY, "—"),
+                        };
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn trend_table_data(&self) -> TableData {
+        let headers = vec!["LW", "Ch", "JEDEC%", "AIAG%", "DI%", "d1%", "d2%", "d3%", "%OOC", "%Comment"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let rows = self
+            .trend_rows
+            .iter()
+            .map(|r| {
+                vec![
+                    r.week.clone(),
+                    r.channels.to_string(),
+                    format!("{:.2}", r.jedec_pct),
+                    format!("{:.2}", r.aiag_pct),
+                    format!("{:.2}", r.di_pct),
+                    format!("{:.2}", r.d1_pct),
+                    format!("{:.2}", r.d2_pct),
+                    format!("{:.2}", r.d3_pct),
+                    r.ooc_pct.map(|v| format!("{:.3}", v)).unwrap_or_default(),
+                    r.comment_pct.map(|v| format!("{:.3}", v)).unwrap_or_default(),
+                ]
+            })
+            .collect();
+        TableData { headers, rows }
     }
 
     fn ui_table_tab(&mut self, ui: &mut egui::Ui, is_summary: bool) {
