@@ -100,7 +100,8 @@ pub fn query_trend(
     cat_abc_only: bool,
     t: &TargetsConfig,
 ) -> Result<Vec<TrendRow>> {
-    let filt = csharp_cat_filter(cat_abc_only);
+    let s_filt = csharp_summary_cat_filter(cat_abc_only);
+    let o_filt = csharp_ooc_cat_filter(cat_abc_only);
     let sql = format!(
         "WITH s AS (
             SELECT Report_Year y, Report_Week w, COUNT(*) channels,
@@ -111,7 +112,7 @@ pub fn query_trend(
                 SUM(CASE WHEN [d2 Status]='Pass' THEN 1 ELSE 0 END) d2,
                 SUM(CASE WHEN [d3 Status]='Pass' THEN 1 ELSE 0 END) d3
             FROM vw_summary_report
-            WHERE Report_Year=?1 AND Report_Week BETWEEN ?2 AND ?3{filt}
+            WHERE Report_Year=?1 AND Report_Week BETWEEN ?2 AND ?3{s_filt}
             GROUP BY 1,2
         ),
         o AS (
@@ -121,7 +122,7 @@ pub fn query_trend(
                 SUM(COALESCE([#Out of Specification],0)) oos,
                 SUM(COALESCE([#No Comment Violation],0)) nc
             FROM vw_ooc_7days
-            WHERE Report_Year=?1 AND Report_Week BETWEEN ?2 AND ?3{filt}
+            WHERE Report_Year=?1 AND Report_Week BETWEEN ?2 AND ?3{o_filt}
             GROUP BY 1,2
         )
         SELECT s.y, s.w, s.channels,
@@ -131,7 +132,7 @@ pub fn query_trend(
             CASE WHEN COALESCE(o.smp,0)>0 THEN 100.0*(1.0 - 1.0*o.nc/o.smp) ELSE NULL END
         FROM s LEFT JOIN o USING(y,w)
         ORDER BY s.y, s.w",
-        filt = filt
+        s_filt = s_filt, o_filt = o_filt
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -196,7 +197,15 @@ pub struct PivotTable {
     pub rows: Vec<Vec<String>>,
 }
 
-fn csharp_cat_filter(cat_abc_only: bool) -> &'static str {
+fn csharp_summary_cat_filter(cat_abc_only: bool) -> &'static str {
+    if cat_abc_only {
+        " AND [Category] IN ('A', 'B', 'C') AND COALESCE([Process], '') NOT IN ('LASERG', 'TAPE', '')"
+    } else {
+        ""
+    }
+}
+
+fn csharp_ooc_cat_filter(cat_abc_only: bool) -> &'static str {
     if cat_abc_only {
         " AND [Category] IN ('A', 'B', 'C') AND COALESCE([Process], '') NOT IN ('LASERG', 'CLEAN', 'FlipChip', 'FOLPSM1', 'TAPE', '')"
     } else {
@@ -222,8 +231,12 @@ pub fn query_db_badges(conn: &Connection) -> Result<(i64, i64, i64)> {
 }
 
 pub fn query_area_pivot(conn: &Connection, year: i64, week: &str, kind: &str, cat_abc_only: bool) -> Result<PivotTable> {
-    let filt = csharp_cat_filter(cat_abc_only);
     let kind_l = kind.to_ascii_lowercase();
+    let filt = if kind_l == "ooc" {
+        csharp_ooc_cat_filter(cat_abc_only)
+    } else {
+        csharp_summary_cat_filter(cat_abc_only)
+    };
     if kind_l == "ooc" {
         let sql = format!(
             "SELECT COALESCE([Area], 'Unknown') AS area, COALESCE([Process], 'Unknown') AS proc,
@@ -332,11 +345,93 @@ pub fn query_area_pivot(conn: &Connection, year: i64, week: &str, kind: &str, ca
         });
     }
 
+    if kind_l == "d2" || kind_l == "d3" {
+        let (title, band_col, status_col, c1, c2, c3) = if kind_l == "d2" {
+            (
+                "5. d2 Status",
+                "[Control Limits Condition]",
+                "[d2 Status]",
+                "Control Limis too wide",
+                "Control limits too tight",
+                "Control Limits OK",
+            )
+        } else {
+            (
+                "6. d3 Status",
+                "[Process Average Status]",
+                "[d3 Status]",
+                "Process average Shift Down",
+                "Process average Shift up",
+                "Process Average Center",
+            )
+        };
+        let sql = format!(
+            "SELECT COALESCE([Area], 'Unknown'), COALESCE([Process], 'Unknown'),
+                SUM(CASE WHEN {band_col} = '{c1}' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN {band_col} = '{c2}' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN {band_col} = '{c3}' THEN 1 ELSE 0 END),
+                COUNT(*),
+                SUM(CASE WHEN {status_col} = 'Pass' THEN 1 ELSE 0 END)
+             FROM vw_summary_report
+             WHERE [Report_Year] = ?1 AND [Report_Week] = ?2{filt}
+             GROUP BY 1, 2 ORDER BY 1, 2",
+            band_col = band_col,
+            status_col = status_col,
+            c1 = c1,
+            c2 = c2,
+            c3 = c3,
+            filt = filt
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let raw: Vec<(String, String, i64, i64, i64, i64, i64)> = stmt
+            .query_map(params![year, week], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut rows = Vec::new();
+        let mut cur_area = String::new();
+        let (mut a1, mut a2, mut a3, mut at, mut ap) = (0i64, 0i64, 0i64, 0i64, 0i64);
+        let (mut g1, mut g2, mut g3, mut gt, mut gp) = (0i64, 0i64, 0i64, 0i64, 0i64);
+        let fmt_d = |a: &str, p: &str, v1: i64, v2: i64, v3: i64, tot: i64, pass_cnt: i64| -> Vec<String> {
+            let pct = if tot > 0 { 100.0 * pass_cnt as f64 / tot as f64 } else { 0.0 };
+            vec![
+                a.to_string(),
+                p.to_string(),
+                v1.to_string(),
+                v2.to_string(),
+                v3.to_string(),
+                tot.to_string(),
+                format!("{:.1}%", pct),
+            ]
+        };
+        for (area, proc_name, v1, v2, v3, tot, pass_cnt) in raw {
+            if !cur_area.is_empty() && cur_area != area {
+                rows.push(fmt_d(&format!("{} Total", cur_area), "", a1, a2, a3, at, ap));
+                a1 = 0; a2 = 0; a3 = 0; at = 0; ap = 0;
+            }
+            cur_area = area.clone();
+            a1 += v1; a2 += v2; a3 += v3; at += tot; ap += pass_cnt;
+            g1 += v1; g2 += v2; g3 += v3; gt += tot; gp += pass_cnt;
+            rows.push(fmt_d(&area, &proc_name, v1, v2, v3, tot, pass_cnt));
+        }
+        if !cur_area.is_empty() {
+            rows.push(fmt_d(&format!("{} Total", cur_area), "", a1, a2, a3, at, ap));
+        }
+        rows.push(fmt_d("Grand Total", "", g1, g2, g3, gt, gp));
+        return Ok(PivotTable {
+            title: title.to_string(),
+            headers: vec!["Area", "Process", c1, c2, c3, "Grand Total", "% Pass"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            rows,
+        });
+    }
+
     let (title, col) = match kind_l.as_str() {
         "di" => ("3. DI Status", "[DI status]"),
-        "d1" => ("4. d1 Status", "[d1 Status]"),
-        "d2" => ("5. d2 Status", "[d2 Status]"),
-        _ => ("6. d3 Status", "[d3 Status]"),
+        _ => ("4. d1 Status", "[d1 Status]"),
     };
     let sql = format!(
         "SELECT COALESCE([Area], 'Unknown'), COALESCE([Process], 'Unknown'),
@@ -406,17 +501,30 @@ pub fn query_kpis(conn: &Connection, year: i64, week: &str, cat_abc_only: bool) 
     let d3_gt = d3.rows.last();
     let o_gt = ooc.rows.last();
 
+    let active = parse_i(j_gt.and_then(|r| r.get(5)));
+    let pct = |num: i64, den: i64| -> f64 {
+        if den > 0 { 100.0 * num as f64 / den as f64 } else { 0.0 }
+    };
+    let j_15 = parse_i(j_gt.and_then(|r| r.get(3)));
+    let j_20 = parse_i(j_gt.and_then(|r| r.get(4)));
+    let a_167 = parse_i(a_gt.and_then(|r| r.get(3)));
+    let a_20 = parse_i(a_gt.and_then(|r| r.get(4)));
+    let di_pass = parse_i(d_gt.and_then(|r| r.get(3)));
+    let di_tot = parse_i(d_gt.and_then(|r| r.get(4)));
+    let d1_pass = parse_i(d1_gt.and_then(|r| r.get(3)));
+    let d1_tot = parse_i(d1_gt.and_then(|r| r.get(4)));
+
     Ok(KpiSummary {
-        active_channels: parse_i(j_gt.and_then(|r| r.get(5))),
-        cpk_jedec_pass_pct: parse_pct(j_gt.and_then(|r| r.get(6))),
-        cpk_jedec_gt2_pct: parse_pct(j_gt.and_then(|r| r.get(7))),
-        cpk_aiag_pass_pct: parse_pct(a_gt.and_then(|r| r.get(6))),
-        cpk_aiag_gt2_pct: parse_pct(a_gt.and_then(|r| r.get(7))),
-        di_pass_pct: parse_pct(d_gt.and_then(|r| r.get(5))),
-        di_pass_cnt: parse_i(d_gt.and_then(|r| r.get(3))),
-        d1_pass_pct: parse_pct(d1_gt.and_then(|r| r.get(5))),
-        d2_pass_pct: parse_pct(d2_gt.and_then(|r| r.get(5))),
-        d3_pass_pct: parse_pct(d3_gt.and_then(|r| r.get(5))),
+        active_channels: active,
+        cpk_jedec_pass_pct: pct(j_15 + j_20, active),
+        cpk_jedec_gt2_pct: pct(j_20, active),
+        cpk_aiag_pass_pct: pct(a_167 + a_20, active),
+        cpk_aiag_gt2_pct: pct(a_20, active),
+        di_pass_pct: pct(di_pass, di_tot),
+        di_pass_cnt: di_pass,
+        d1_pass_pct: pct(d1_pass, d1_tot),
+        d2_pass_pct: parse_pct(d2_gt.and_then(|r| r.get(6))),
+        d3_pass_pct: parse_pct(d3_gt.and_then(|r| r.get(6))),
         ooc_7d_pct: parse_pct(o_gt.and_then(|r| r.get(6))),
         comment_pct: parse_pct(o_gt.and_then(|r| r.get(8))),
     })

@@ -47,6 +47,7 @@ impl AppTheme {
             AppTheme::WarmCream => egui::Color32::from_rgb(0xFF, 0xF6, 0xE5),
         }
     }
+    #[allow(dead_code)]
     fn strip(&self) -> egui::Color32 {
         match self {
             AppTheme::Sky => egui::Color32::from_rgb(0xD6, 0xE8, 0xFF),
@@ -80,7 +81,7 @@ pub struct CpkApp {
     search_text: String,
     badges: (i64, i64, i64),
     kpi: KpiSummary,
-    pivots: Vec<PivotTable>,
+    pivots: Vec<Result<PivotTable, String>>,
     summary_table: TableData,
     ooc_table: TableData,
     comp_table: TableData,
@@ -121,6 +122,7 @@ pub struct CpkApp {
     show_howto_win: bool,
     kpi_error: Option<String>,
     jump_to_pivot: Option<usize>,
+    pivot_y_offsets: [f32; 7],
     trend_from: String,
     trend_to: String,
     trend_rows: Vec<TrendRow>,
@@ -201,6 +203,7 @@ impl CpkApp {
             show_howto_win: false,
             kpi_error: None,
             jump_to_pivot: None,
+            pivot_y_offsets: [0.0; 7],
             trend_from: "LW01".to_string(),
             trend_to: "LW52".to_string(),
             trend_rows: vec![],
@@ -316,7 +319,10 @@ impl CpkApp {
 
         self.pivots = ["jedec", "aiag", "di", "d1", "d2", "d3", "ooc"]
             .iter()
-            .filter_map(|k| query_area_pivot(&conn, self.selected_year, &self.selected_week, k, self.cat_abc_only).ok())
+            .map(|k| {
+                query_area_pivot(&conn, self.selected_year, &self.selected_week, k, self.cat_abc_only)
+                    .map_err(|e| format!("{} error: {}", k, e))
+            })
             .collect();
 
         self.summary_table = load_query_table(
@@ -768,14 +774,15 @@ impl CpkApp {
         let pass_col = egui::Color32::from_rgb(0x0B, 0x6B, 0x2F);
         let fail_col = egui::Color32::from_rgb(0xB0, 0x00, 0x20);
         let border = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xC9, 0xD3, 0xE0));
-        let strip_col = self.theme.strip();
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("✔ ผ่านเป้าหมาย").color(pass_col).family(bold_fam.clone()));
-            ui.label(" | ");
-            ui.label(egui::RichText::new("✖ ไม่ผ่าน").color(fail_col).family(bold_fam.clone()));
-            ui.label(" | ");
-            ui.colored_label(egui::Color32::GRAY, "— ไม่มีข้อมูล (สีตามสถานะในฐาน)");
+            ui.label(egui::RichText::new("OK = ผ่านเป้า").color(pass_col).family(bold_fam.clone()));
+            ui.label(" · ");
+            ui.label(egui::RichText::new("NG = ไม่ผ่าน").color(fail_col).family(bold_fam.clone()));
+            ui.label(" · ");
+            ui.colored_label(egui::Color32::GRAY, "— = ไม่มีข้อมูล");
+            ui.separator();
+            ui.label("หมายเหตุ: d2 นับตาม Control Limits Condition");
             ui.separator();
             ui.label("ไปที่ตาราง:");
             for i in 1..=7 {
@@ -786,114 +793,327 @@ impl CpkApp {
         });
         ui.separator();
 
+        // C.5: read width BEFORE outer ScrollArea
+        let w = ui.available_width();
+        let two_col = w >= 1200.0;
+
         ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::both()
+        let mut scroll_area = egui::ScrollArea::both()
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .show(ui, |ui| {
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+        if let Some(target_idx) = self.jump_to_pivot.take() {
+            if target_idx < 7 {
+                scroll_area = scroll_area.vertical_scroll_offset(self.pivot_y_offsets[target_idx]);
+            }
+        }
+        scroll_area.show(ui, |ui| {
+                let content_top = ui.min_rect().top();
                 if let Some(err) = &self.kpi_error {
                     ui.colored_label(fail_col, format!("— {}", err));
                 } else {
-                    ui.horizontal_wrapped(|ui| {
-                        let kpi_cards: Vec<(&str, String, Option<bool>)> = vec![
-                            ("Active Channels (Total)", format!("{}", self.kpi.active_channels), None),
-                            ("Overall % Cpk(JEDEC) > 1.5 (Target >= 90%)", format!("{:.1}% (>2.0: {:.1}%)", self.kpi.cpk_jedec_pass_pct, self.kpi.cpk_jedec_gt2_pct), Some(self.kpi.cpk_jedec_pass_pct >= self.targets.jedec_pct)),
-                            ("Overall % Cpk(AIAG) > 1.67 (Target >= 90%)", format!("{:.1}% (>2.0: {:.1}%)", self.kpi.cpk_aiag_pass_pct, self.kpi.cpk_aiag_gt2_pct), Some(self.kpi.cpk_aiag_pass_pct >= self.targets.aiag_pct)),
-                            ("Overall % Pass DI >= 0.7 (Target >= 90%)", format!("{:.1}% (Pass {}/{})", self.kpi.di_pass_pct, self.kpi.di_pass_cnt, self.kpi.active_channels), Some(self.kpi.di_pass_pct >= self.targets.di_pct)),
-                            ("7-Days %OOC (Target <= 1%)", format!("{:.2}%", self.kpi.ooc_7d_pct), Some(self.kpi.ooc_7d_pct <= self.targets.ooc_max_pct)),
-                            ("7-Days %Comment (Target >= 90%)", format!("{:.2}%", self.kpi.comment_pct), Some(self.kpi.comment_pct >= self.targets.comment_pct)),
-                        ];
-                        for (title, val, ok_opt) in kpi_cards {
-                            egui::Frame::none()
-                                .fill(egui::Color32::WHITE)
-                                .stroke(border)
-                                .rounding(4.0)
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        egui::Frame::none().fill(strip_col).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
-                                            ui.label(egui::RichText::new(title).family(bold_fam.clone()).size(11.0).color(egui::Color32::from_rgb(15, 32, 67)));
-                                        });
-                                        egui::Frame::none().inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
-                                            let (disp, col) = match ok_opt {
-                                                Some(true) => (format!("✔ {}", val), pass_col),
-                                                Some(false) => (format!("✖ ไม่ผ่าน {}", val), fail_col),
-                                                None => (val, egui::Color32::from_rgb(15, 32, 67)),
-                                            };
-                                            ui.label(egui::RichText::new(disp).family(bold_fam.clone()).size(15.0).color(col));
-                                        });
-                                    });
-                                });
-                        }
-                    });
-                }
-                ui.add_space(8.0);
+                    // C.4: 5 KPI cards, 5px coloured left bar, fixed width & height
+                    let gap = 12.0_f32;
+                    let card_w = ((w - 16.0 - 4.0 * gap) / 5.0).max(165.0);
+                    let card_h = 76.0_f32;
+                    let navy = egui::Color32::from_rgb(0x1E, 0x29, 0x3B);
+                    let grey_lbl = egui::Color32::from_rgb(0x64, 0x74, 0x8B);
 
-                for (idx, tbl) in self.pivots.iter().enumerate() {
-                    let box_resp = egui::Frame::none()
-                        .fill(egui::Color32::WHITE)
-                        .stroke(border)
-                        .rounding(4.0)
-                        .show(ui, |ui| {
-                            egui::Frame::none().fill(strip_col).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
-                                ui.label(egui::RichText::new(&tbl.title).family(bold_fam.clone()).size(13.5).color(egui::Color32::from_rgb(15, 32, 67)));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let cards: Vec<(&str, String, Option<bool>)> = vec![
+                            ("Active Channels (Total)", format!("{}", self.kpi.active_channels), None),
+                            (
+                                "Overall % Cpk(JEDEC) > 1.5",
+                                format!("{:.2}% (>2.0: {:.1}%)", self.kpi.cpk_jedec_pass_pct, self.kpi.cpk_jedec_gt2_pct),
+                                Some(self.kpi.cpk_jedec_pass_pct >= self.targets.jedec_pct),
+                            ),
+                            (
+                                "Overall % Cpk(AIAG) > 1.67",
+                                format!("{:.2}% (>2.0: {:.1}%)", self.kpi.cpk_aiag_pass_pct, self.kpi.cpk_aiag_gt2_pct),
+                                Some(self.kpi.cpk_aiag_pass_pct >= self.targets.aiag_pct),
+                            ),
+                            (
+                                "Overall % Pass DI >= 0.7",
+                                format!("{:.2}% ({}/{})", self.kpi.di_pass_pct, self.kpi.di_pass_cnt, self.kpi.active_channels),
+                                Some(self.kpi.di_pass_pct >= self.targets.di_pct),
+                            ),
+                        ];
+
+                        for (title, val, ok_opt) in cards {
+                            let bar_col = match ok_opt {
+                                Some(true) => pass_col,
+                                Some(false) => fail_col,
+                                None => navy,
+                            };
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(rect, 4.0, egui::Color32::WHITE);
+                            p.rect_stroke(rect, 4.0, border);
+                            let bar_rect = egui::Rect::from_min_size(rect.min, egui::vec2(5.0, card_h));
+                            p.rect_filled(bar_rect, 2.0, bar_col);
+
+                            let inner = rect.shrink2(egui::vec2(10.0, 8.0)).translate(egui::vec2(3.0, 0.0));
+                            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(title).size(11.5).color(grey_lbl));
+                                    ui.add_space(4.0);
+                                    let val_txt = match ok_opt {
+                                        Some(true) => format!("OK  {}", val),
+                                        Some(false) => format!("NG  {}", val),
+                                        None => val,
+                                    };
+                                    ui.label(egui::RichText::new(val_txt).family(bold_fam.clone()).size(17.0).color(bar_col));
+                                });
                             });
-                            ui.push_id(format!("pivot_tbl_{}", idx), |ui| {
-                                egui::Grid::new(format!("pivot_grid_{}", idx)).striped(true).show(ui, |ui| {
-                                    for h in &tbl.headers {
-                                        egui::Frame::none().fill(egui::Color32::from_rgb(225, 230, 238)).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| {
-                                            ui.label(egui::RichText::new(h).family(bold_fam.clone()));
-                                        });
-                                    }
-                                    ui.end_row();
-                                    for r in &tbl.rows {
-                                        let is_tot = r.first().map(|s| s.ends_with("Total")).unwrap_or(false);
-                                        for (c_idx, cell) in r.iter().enumerate() {
-                                            let hdr = tbl.headers.get(c_idx).map(|s| s.as_str()).unwrap_or("");
-                                            let mut text = cell.clone();
-                                            let mut col_override = None;
-                                            if is_tot && hdr.starts_with('%') && hdr != "% Cpk > 2.0" && hdr != "% OOS" {
-                                                if let Ok(v) = cell.trim_end_matches('%').parse::<f64>() {
-                                                    let ok = match (idx, hdr) {
-                                                        (0, _) => v >= self.targets.jedec_pct,
-                                                        (1, _) => v >= self.targets.aiag_pct,
-                                                        (2, _) => v >= self.targets.di_pct,
-                                                        (3, _) => v >= self.targets.d1_pct,
-                                                        (4, _) => v >= self.targets.d2_pct,
-                                                        (5, _) => v >= self.targets.d3_pct,
-                                                        (6, "% OOC") => v <= self.targets.ooc_max_pct,
-                                                        (6, "% Comment") => v >= self.targets.comment_pct,
-                                                        _ => true,
-                                                    };
-                                                    if ok {
-                                                        text = format!("✔ {}", cell);
-                                                        col_override = Some(pass_col);
-                                                    } else {
-                                                        text = format!("✖ ไม่ผ่าน {}", cell);
-                                                        col_override = Some(fail_col);
-                                                    }
-                                                }
-                                            }
-                                            let mut rt = egui::RichText::new(text);
-                                            if is_tot {
-                                                rt = rt.family(bold_fam.clone());
-                                            }
-                                            if let Some(c) = col_override {
-                                                rt = rt.color(c);
-                                            }
-                                            ui.label(rt);
-                                        }
-                                        ui.end_row();
-                                    }
+                        }
+
+                        // Card 5: combined 7-Days %OOC & %Comment
+                        let ooc_ok = self.kpi.ooc_7d_pct <= self.targets.ooc_max_pct;
+                        let com_ok = self.kpi.comment_pct >= self.targets.comment_pct;
+                        let bar_col5 = if ooc_ok && com_ok { pass_col } else { fail_col };
+                        let (rect5, _) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::hover());
+                        let p5 = ui.painter();
+                        p5.rect_filled(rect5, 4.0, egui::Color32::WHITE);
+                        p5.rect_stroke(rect5, 4.0, border);
+                        p5.rect_filled(egui::Rect::from_min_size(rect5.min, egui::vec2(5.0, card_h)), 2.0, bar_col5);
+
+                        let inner5 = rect5.shrink2(egui::vec2(10.0, 8.0)).translate(egui::vec2(3.0, 0.0));
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner5), |ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new("7-Days %OOC / %Comment").size(11.5).color(grey_lbl));
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let c_ooc = if ooc_ok { pass_col } else { fail_col };
+                                    let c_com = if com_ok { pass_col } else { fail_col };
+                                    ui.label(egui::RichText::new(format!("{:.2}%", self.kpi.ooc_7d_pct)).family(bold_fam.clone()).size(16.0).color(c_ooc));
+                                    ui.label(egui::RichText::new("/").size(15.0).color(grey_lbl));
+                                    ui.label(egui::RichText::new(format!("{:.2}%", self.kpi.comment_pct)).family(bold_fam.clone()).size(16.0).color(c_com));
                                 });
                             });
                         });
-                    if self.jump_to_pivot == Some(idx) {
-                        box_resp.response.scroll_to_me(Some(egui::Align::TOP));
-                        self.jump_to_pivot = None;
-                    }
-                    ui.add_space(8.0);
+                    });
                 }
+                ui.add_space(12.0);
+
+                let targets = self.targets.clone();
+                let pivots = &self.pivots;
+                let mut offsets = self.pivot_y_offsets;
+
+                if two_col {
+                    let col_w = ((w - 20.0 - 12.0) / 2.0).max(400.0);
+                    for pair in [(0usize, 1usize), (2, 3), (4, 5)] {
+                        ui.columns(2, |cols| {
+                            cols[0].spacing_mut().item_spacing.x = 12.0;
+                            if let Some(res) = pivots.get(pair.0) {
+                                let y = Self::render_pivot_box(&mut cols[0], pair.0, res, col_w, &targets);
+                                offsets[pair.0] = (y - content_top).max(0.0);
+                            }
+                            if let Some(res) = pivots.get(pair.1) {
+                                let y = Self::render_pivot_box(&mut cols[1], pair.1, res, col_w, &targets);
+                                offsets[pair.1] = (y - content_top).max(0.0);
+                            }
+                        });
+                        ui.add_space(12.0);
+                    }
+                } else {
+                    let full_w = (w - 20.0).max(400.0);
+                    for idx in 0..6 {
+                        if let Some(res) = pivots.get(idx) {
+                            let y = Self::render_pivot_box(ui, idx, res, full_w, &targets);
+                            offsets[idx] = (y - content_top).max(0.0);
+                            ui.add_space(12.0);
+                        }
+                    }
+                }
+
+                // Table 7 full width below
+                if let Some(res7) = pivots.get(6) {
+                    let full_w = (w - 20.0).max(400.0);
+                    let y = Self::render_pivot_box(ui, 6, res7, full_w, &targets);
+                    offsets[6] = (y - content_top).max(0.0);
+                    ui.add_space(12.0);
+                }
+
+                self.pivot_y_offsets = offsets;
             });
+    }
+
+    fn render_pivot_box(
+        ui: &mut egui::Ui,
+        idx: usize,
+        res: &Result<PivotTable, String>,
+        box_w: f32,
+        targets: &TargetsConfig,
+    ) -> f32 {
+        let bold_fam = egui::FontFamily::Name("noto_bold".into());
+        let pass_col = egui::Color32::from_rgb(0x0B, 0x6B, 0x2F);
+        let fail_col = egui::Color32::from_rgb(0xB0, 0x00, 0x20);
+        let border = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xC9, 0xD3, 0xE0));
+        let title_bg = egui::Color32::from_rgb(0x1E, 0x29, 0x3B);
+        let hdr_bg = egui::Color32::from_rgb(0xF1, 0xF5, 0xF9);
+
+        let title_text = match idx {
+            0 => format!("1. Cpk(JEDEC) Status | Target (SPACE): Over all (Cpk > 1.5) >= {:.1}%", targets.jedec_pct),
+            1 => format!("2. Cpk(AIAG) Status | Target (SPACE): Over all (Cpk > 1.67) >= {:.1}%", targets.aiag_pct),
+            2 => format!("3. DI Status | Target (SPACE): Over all (DI >= 0.7) >= {:.1}%", targets.di_pct),
+            3 => format!("4. d1 Status | Target (SPACE): Over all (d1 >= 0.7) >= {:.1}%", targets.d1_pct),
+            4 => format!("5. d2 Status | Target (SPACE): Over all (d2 >= 0.7) >= {:.1}%", targets.d2_pct),
+            5 => format!("6. d3 Status | Target (SPACE): Over all (d3 >= 0.7) >= {:.1}%", targets.d3_pct),
+            _ => format!("7. OOC & Comment Summary | Target: %OOC <= {:.1}% | %Comment >= {:.1}%", targets.ooc_max_pct, targets.comment_pct),
+        };
+
+        let box_resp = egui::Frame::none()
+            .fill(egui::Color32::WHITE)
+            .stroke(border)
+            .rounding(4.0)
+            .show(ui, |ui| {
+                ui.set_width(box_w);
+                egui::Frame::none()
+                    .fill(title_bg)
+                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.set_width(box_w - 16.0);
+                        ui.label(egui::RichText::new(title_text).family(bold_fam.clone()).size(12.5).color(egui::Color32::WHITE));
+                    });
+
+                let tbl = match res {
+                    Ok(t) => t,
+                    Err(e) => {
+                        ui.colored_label(fail_col, format!("— {}", e));
+                        return;
+                    }
+                };
+
+                let ncols = tbl.headers.len().max(1);
+                let inner_w = ui.available_width().min(box_w - 4.0).max(300.0);
+                let area_w = 108.0_f32;
+                let num_cols = ncols.saturating_sub(2).max(1);
+                let min_num_w = if ncols >= 8 { 46.0 } else { 54.0 };
+                let proc_w = (inner_w - area_w - num_cols as f32 * min_num_w).clamp(68.0, 130.0);
+                let rem_w = (inner_w - area_w - proc_w).max(num_cols as f32 * 40.0);
+                let each_num_w = (rem_w / num_cols as f32).floor();
+
+                ui.push_id(format!("pivot_tbl_{}", idx), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut tb = egui_extras::TableBuilder::new(ui)
+                        .vscroll(false)
+                        .striped(false)
+                        .cell_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight));
+                    tb = tb.column(egui_extras::Column::exact(area_w));
+                    tb = tb.column(egui_extras::Column::exact(proc_w));
+                    for _ in 2..ncols {
+                        tb = tb.column(egui_extras::Column::exact(each_num_w));
+                    }
+
+                    let hdr_h = if idx == 4 || idx == 5 { 48.0 } else { 42.0 };
+                    tb.header(hdr_h, |mut header| {
+                        for h in &tbl.headers {
+                            let disp_h = match (idx, h.as_str()) {
+                                (2, "% Pass") => "% Pass\nDI",
+                                (3, "% Pass") => "% Pass\nd1",
+                                (4, "% Pass") => "% Pass\nd2",
+                                (5, "% Pass") => "% Pass\nd3",
+                                (_, "1.5 < Cpk < 2") => "1.5 <\nCpk < 2",
+                                (_, "1.67 < Cpk <2.0") => "1.67 <\nCpk <2.0",
+                                (_, "% Cpk > 1.5") => "% Cpk\n> 1.5",
+                                (_, "% Cpk > 1.67") => "% Cpk\n> 1.67",
+                                (_, "% Cpk > 2.0") => "% Cpk\n> 2.0",
+                                (_, "Grand Total") => "Grand\nTotal",
+                                (_, "Control Limis too wide") => "Control\nLimits\ntoo wide",
+                                (_, "Control limits too tight") => "Control\nlimits\ntoo tight",
+                                (_, "Control Limits OK") => "Control\nLimits\nOK",
+                                (_, "Process average Shift Down") => "Process\naverage\nShift Down",
+                                (_, "Process average Shift up") => "Process\naverage\nShift up",
+                                (_, "Process Average Center") => "Process\nAverage\nCenter",
+                                _ => h.as_str(),
+                            };
+                            let hdr_size = if idx == 4 || idx == 5 { 10.0 } else { 10.5 };
+                            header.col(|ui| {
+                                ui.painter().rect_filled(ui.max_rect(), 0.0, hdr_bg);
+                                ui.add(egui::Label::new(egui::RichText::new(disp_h).family(bold_fam.clone()).size(hdr_size).color(title_bg)).wrap());
+                            });
+                        }
+                    })
+                    .body(|mut body| {
+                        let mut prev_area = String::new();
+                        for r in &tbl.rows {
+                            let area_val = r.first().map(|s| s.as_str()).unwrap_or("");
+                            let is_grand = area_val == "Grand Total";
+                            let is_area_tot = !is_grand && area_val.ends_with(" Total");
+                            let is_tot = is_grand || is_area_tot;
+                            let show_area = is_tot || area_val != prev_area;
+                            let group_start = !is_tot && !prev_area.is_empty() && area_val != prev_area;
+                            if !is_tot {
+                                prev_area = area_val.to_string();
+                            }
+
+                            let row_bg = if is_grand {
+                                egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                            } else if is_area_tot {
+                                egui::Color32::from_rgb(0xEA, 0xF1, 0xFB)
+                            } else {
+                                egui::Color32::WHITE
+                            };
+
+                            body.row(22.0, |mut row| {
+                                for (c_idx, cell) in r.iter().enumerate() {
+                                    let hdr = tbl.headers.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                                    let mut text = if c_idx == 0 && !show_area {
+                                        String::new()
+                                    } else {
+                                        cell.clone()
+                                    };
+                                    let mut col_override = None;
+                                    if hdr.starts_with('%') && hdr != "% Cpk > 2.0" && hdr != "% OOS" {
+                                        if let Ok(v) = cell.trim_end_matches('%').parse::<f64>() {
+                                            let ok = match (idx, hdr) {
+                                                (0, _) => v >= targets.jedec_pct,
+                                                (1, _) => v >= targets.aiag_pct,
+                                                (2, _) => v >= targets.di_pct,
+                                                (3, _) => v >= targets.d1_pct,
+                                                (4, _) => v >= targets.d2_pct,
+                                                (5, _) => v >= targets.d3_pct,
+                                                (6, "% OOC") => v <= targets.ooc_max_pct,
+                                                (6, "% Comment") => v >= targets.comment_pct,
+                                                _ => true,
+                                            };
+                                            col_override = Some(if ok { pass_col } else { fail_col });
+                                        }
+                                    }
+                                    if c_idx == 0 && text == "Grand Total" {
+                                        text = "Grand Total".to_string();
+                                    }
+                                    row.col(|ui| {
+                                        let rect = ui.max_rect();
+                                        ui.painter().rect_filled(rect, 0.0, row_bg);
+                                        if is_grand {
+                                            ui.painter().line_segment(
+                                                [rect.left_top(), rect.right_top()],
+                                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                                            );
+                                        } else if group_start {
+                                            ui.painter().line_segment(
+                                                [rect.left_top(), rect.right_top()],
+                                                egui::Stroke::new(0.8_f32, egui::Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                                            );
+                                        }
+                                        let mut rt = egui::RichText::new(text).size(11.5);
+                                        if is_tot {
+                                            rt = rt.family(bold_fam.clone());
+                                        }
+                                        if let Some(c) = col_override {
+                                            rt = rt.color(c);
+                                        }
+                                        ui.label(rt);
+                                    });
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+
+        box_resp.response.rect.top()
     }
 
     fn ui_trend(&mut self, ui: &mut egui::Ui) {
